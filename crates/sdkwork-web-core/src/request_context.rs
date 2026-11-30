@@ -215,6 +215,15 @@ pub struct WebAuthContext {
 pub struct WebScopeContext {
     pub data_scope: Vec<String>,
     pub permission_scope: Vec<String>,
+    /// IAM role codes the authenticated subject currently holds, resolved by
+    /// the identity provider from its role bindings — never from the request.
+    ///
+    /// Role-based catalog visibility (`DATA_VISIBILITY_POLICY_SPEC.md`) filters
+    /// rows by this list. A credential that resolves no roles (service account,
+    /// API key without role bindings) carries an empty list and therefore only
+    /// reaches records that are open to every role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub role_codes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -382,6 +391,14 @@ impl WebRequestPrincipal {
     pub fn api_key_id(&self) -> Option<&str> {
         self.auth.api_key_id.as_deref()
     }
+
+    /// IAM role codes the authenticated subject holds.
+    ///
+    /// Empty means the credential carries no role binding; it is not a
+    /// wildcard. Visibility checks must treat it as "no role matches".
+    pub fn role_codes(&self) -> &[String] {
+        &self.scopes.role_codes
+    }
 }
 
 #[derive(Default)]
@@ -397,6 +414,7 @@ pub struct WebRequestPrincipalBuilder {
     auth_level: Option<WebAuthLevel>,
     data_scope: Vec<String>,
     permission_scope: Vec<String>,
+    role_codes: Vec<String>,
     api_key_id: Option<String>,
     subject_type: Option<WebSubjectType>,
     display_name: Option<String>,
@@ -461,6 +479,16 @@ impl WebRequestPrincipalBuilder {
         self
     }
 
+    /// IAM role codes resolved by the identity provider for this subject.
+    ///
+    /// The list is normalized (trimmed, lowercase, sorted, deduped) by the
+    /// identity-provider adapter; the framework only carries it so visibility
+    /// predicates compare canonical values.
+    pub fn role_codes(mut self, value: Vec<String>) -> Self {
+        self.role_codes = value;
+        self
+    }
+
     pub fn api_key_id(mut self, value: Option<String>) -> Self {
         self.api_key_id = value;
         self
@@ -522,6 +550,7 @@ impl WebRequestPrincipalBuilder {
             scopes: WebScopeContext {
                 data_scope: self.data_scope,
                 permission_scope: self.permission_scope,
+                role_codes: self.role_codes,
             },
         }
     }
