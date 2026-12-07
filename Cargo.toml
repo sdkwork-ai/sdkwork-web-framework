@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = [
     "crates/sdkwork-api-web-framework-assembly",
@@ -49,7 +49,7 @@ http = "1"
 ipnet = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "signal"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "sync", "signal", "time"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["cors"] }
 tracing = "0.1"

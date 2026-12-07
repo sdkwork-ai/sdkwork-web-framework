@@ -3,6 +3,7 @@
 #[cfg(feature = "admin-api")]
 mod admin_api;
 mod api_assembly;
+mod catalog_cache;
 mod env_config;
 mod fallback;
 mod framework;
@@ -25,6 +26,10 @@ mod tracing_init;
 
 #[cfg(feature = "admin-api")]
 pub use admin_api::{mount_web_framework_admin_api, WebFrameworkAdminMount};
+pub use catalog_cache::{
+    describe_state as describe_catalog_state, CatalogCache, CatalogLoader, CatalogRefreshConfig,
+    CatalogRefresher,
+};
 pub use api_assembly::{
     finalize_host_route_manifest, merge_route_manifest_mounts, permission_catalog,
     prepare_host_route_manifest, ApiAssemblyContribution, ApiModuleRegistry, ComposedApiAssembly,
