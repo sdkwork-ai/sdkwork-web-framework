@@ -179,7 +179,11 @@ pub fn describe_state<T: Send + Sync + 'static>(
             cache.attempts(),
             cache.failures(),
             cache.last_duration_millis(),
-            if cache.is_stale(interval) { " STALE" } else { "" },
+            if cache.is_stale(interval) {
+                " STALE"
+            } else {
+                ""
+            },
         ),
         None => format!("{}: not published yet", cache.label()),
     }
@@ -493,7 +497,10 @@ mod tests {
     fn refresher(
         loader: Arc<FakeLoader>,
         seconds: u64,
-    ) -> (Arc<CatalogCache<u64>>, Arc<CatalogRefresher<u64, FakeLoader>>) {
+    ) -> (
+        Arc<CatalogCache<u64>>,
+        Arc<CatalogRefresher<u64, FakeLoader>>,
+    ) {
         let cache = Arc::new(CatalogCache::new("test"));
         let refresher = Arc::new(CatalogRefresher::new(
             cache.clone(),

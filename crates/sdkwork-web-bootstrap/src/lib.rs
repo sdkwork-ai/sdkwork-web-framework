@@ -26,14 +26,14 @@ mod tracing_init;
 
 #[cfg(feature = "admin-api")]
 pub use admin_api::{mount_web_framework_admin_api, WebFrameworkAdminMount};
-pub use catalog_cache::{
-    describe_state as describe_catalog_state, CatalogCache, CatalogLoader, CatalogRefreshConfig,
-    CatalogRefresher,
-};
 pub use api_assembly::{
     finalize_host_route_manifest, merge_route_manifest_mounts, permission_catalog,
     prepare_host_route_manifest, ApiAssemblyContribution, ApiModuleRegistry, ComposedApiAssembly,
     HostedApiAssembly, RouteManifestMount, WebModule,
+};
+pub use catalog_cache::{
+    describe_state as describe_catalog_state, CatalogCache, CatalogLoader, CatalogRefreshConfig,
+    CatalogRefresher,
 };
 pub use env_config::{
     application_cors_layer_from_env, application_security_policy_from_env,
