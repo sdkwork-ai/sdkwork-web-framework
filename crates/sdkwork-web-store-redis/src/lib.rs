@@ -9,8 +9,78 @@ use sdkwork_web_core::{
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 
 const CONCURRENT_ADMISSION_KEY_TTL_SECS: u64 = 7_200;
+
+/// How long one connect attempt may take before the store reports Redis as
+/// unavailable.
+///
+/// `get_multiplexed_async_connection` has no deadline of its own, so a socket
+/// that black-holes (a dropped VPN route, a saturated server refusing SYNs)
+/// parks the caller for the OS retransmission budget — seconds, on the request
+/// path, twice per request. Bounding the connect turns that stall into the same
+/// `dependency_unavailable` answer a refused connection already produces.
+const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// One lazily established multiplexed connection, shared by every check.
+///
+/// Opening a connection per check means a TCP connect (and TLS handshake when
+/// the URL is `rediss://`) for each rate-limit, idempotency and admission call —
+/// up to four handshakes on one authenticated request. A
+/// [`redis::aio::MultiplexedConnection`] is a cheap `Clone` that multiplexes
+/// concurrent commands over one socket, so holding one removes the handshake
+/// from the steady state without serialising callers.
+#[derive(Debug)]
+struct SharedRedisConnection {
+    client: redis::Client,
+    connection: Mutex<Option<redis::aio::MultiplexedConnection>>,
+}
+
+impl SharedRedisConnection {
+    fn new(client: redis::Client) -> Arc<Self> {
+        Arc::new(Self {
+            client,
+            connection: Mutex::new(None),
+        })
+    }
+
+    /// The cached connection, connecting on first use or after a discard.
+    async fn get(&self) -> Result<redis::aio::MultiplexedConnection, WebFrameworkError> {
+        let mut slot = self.connection.lock().await;
+        if let Some(connection) = slot.as_ref() {
+            return Ok(connection.clone());
+        }
+        let connection = tokio::time::timeout(
+            REDIS_CONNECT_TIMEOUT,
+            self.client.get_multiplexed_async_connection(),
+        )
+        .await
+        .map_err(|_| {
+            WebFrameworkError::dependency_unavailable(format!(
+                "redis connect timed out after {} ms",
+                REDIS_CONNECT_TIMEOUT.as_millis()
+            ))
+        })?
+        .map_err(redis_error)?;
+        *slot = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Drop the cached connection so the next call reconnects.
+    ///
+    /// A command that fails on a broken socket must not leave that socket
+    /// cached, or every later call pays a round trip to discover it again.
+    async fn discard(&self) {
+        *self.connection.lock().await = None;
+    }
+
+    /// Report a failed command and drop the socket it ran on.
+    async fn failed(&self, error: redis::RedisError) -> WebFrameworkError {
+        self.discard().await;
+        redis_error(error)
+    }
+}
 
 const CONCURRENT_ADMISSION_ACQUIRE_SCRIPT: &str = r#"
 local current = redis.call('GET', KEYS[1])
@@ -130,7 +200,7 @@ return 1
 
 /// Redis-backed distributed rate limiter (fixed window counter).
 pub struct RedisRateLimitStore {
-    client: redis::Client,
+    connection: Arc<SharedRedisConnection>,
     key_prefix: String,
     rate_limit_script: redis::Script,
 }
@@ -141,7 +211,7 @@ impl RedisRateLimitStore {
         key_prefix: impl Into<String>,
     ) -> Result<Self, redis::RedisError> {
         Ok(Self {
-            client: redis::Client::open(redis_url.as_ref())?,
+            connection: SharedRedisConnection::new(redis::Client::open(redis_url.as_ref())?),
             key_prefix: key_prefix.into(),
             rate_limit_script: redis::Script::new(RATE_LIMIT_SCRIPT),
         })
@@ -159,13 +229,9 @@ impl RedisRateLimitStore {
         now_ms: i64,
         request_member: &str,
     ) -> Result<(), WebFrameworkError> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
-        let result: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .rate_limit_script
             .key(redis_key)
             .arg(max_requests)
@@ -173,8 +239,11 @@ impl RedisRateLimitStore {
             .arg(now_ms)
             .arg(request_member)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        let result = match result {
+            Ok(value) => value,
+            Err(error) => return Err(self.connection.failed(error).await),
+        };
         match result {
             -1 => Err(WebFrameworkError::rate_limit_exceeded(
                 "rate limit exceeded",
@@ -217,7 +286,7 @@ struct RedisIdempotencyPayload {
 
 /// Redis-backed idempotency key registry with response replay.
 pub struct RedisIdempotencyStore {
-    client: redis::Client,
+    connection: Arc<SharedRedisConnection>,
     key_prefix: String,
     begin_script: redis::Script,
     complete_script: redis::Script,
@@ -230,7 +299,7 @@ impl RedisIdempotencyStore {
         key_prefix: impl Into<String>,
     ) -> Result<Self, redis::RedisError> {
         Ok(Self {
-            client: redis::Client::open(redis_url.as_ref())?,
+            connection: SharedRedisConnection::new(redis::Client::open(redis_url.as_ref())?),
             key_prefix: key_prefix.into(),
             begin_script: redis::Script::new(IDEMPOTENCY_BEGIN_SCRIPT),
             complete_script: redis::Script::new(IDEMPOTENCY_COMPLETE_SCRIPT),
@@ -255,11 +324,7 @@ impl IdempotencyStore for RedisIdempotencyStore {
         fingerprint: &str,
         ttl: Duration,
     ) -> Result<IdempotencyBeginOutcome, WebFrameworkError> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
         let payload = RedisIdempotencyPayload {
             fingerprint: fingerprint.to_owned(),
@@ -267,15 +332,18 @@ impl IdempotencyStore for RedisIdempotencyStore {
         };
         let serialized = serde_json::to_string(&payload).map_err(encode_error)?;
         let ttl_secs = ttl.as_secs().max(1) as i64;
-        let result: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .begin_script
             .key(redis_key.clone())
             .arg(serialized)
             .arg(ttl_secs)
             .arg(fingerprint)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        let result = match result {
+            Ok(value) => value,
+            Err(error) => return Err(self.connection.failed(error).await),
+        };
         match result {
             1 => Ok(IdempotencyBeginOutcome::Leader),
             2 => {
@@ -306,26 +374,25 @@ impl IdempotencyStore for RedisIdempotencyStore {
         record: IdempotencyResponseRecord,
         ttl: Duration,
     ) -> Result<(), WebFrameworkError> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
         let payload = RedisIdempotencyPayload {
             fingerprint: fingerprint.to_owned(),
             response: Some(record),
         };
         let serialized = serde_json::to_string(&payload).map_err(encode_error)?;
-        let result: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .complete_script
             .key(redis_key)
             .arg(fingerprint)
             .arg(serialized)
             .arg(ttl.as_secs().max(1) as i64)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        let result = match result {
+            Ok(value) => value,
+            Err(error) => return Err(self.connection.failed(error).await),
+        };
         match result {
             0 => Err(WebFrameworkError::bad_request(
                 "idempotency key was not reserved",
@@ -338,19 +405,18 @@ impl IdempotencyStore for RedisIdempotencyStore {
     }
 
     async fn release(&self, key: &str, fingerprint: &str) -> Result<(), WebFrameworkError> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
-        let _: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .release_script
             .key(redis_key)
             .arg(fingerprint)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        match result {
+            Ok(_) => {}
+            Err(error) => return Err(self.connection.failed(error).await),
+        }
         Ok(())
     }
 }
@@ -371,7 +437,7 @@ pub fn shared_idempotency_store(
 
 /// Redis-backed distributed per-tenant concurrent request admission.
 pub struct RedisConcurrentAdmissionStore {
-    client: redis::Client,
+    connection: Arc<SharedRedisConnection>,
     key_prefix: String,
     acquire_script: redis::Script,
     release_script: redis::Script,
@@ -383,7 +449,7 @@ impl RedisConcurrentAdmissionStore {
         key_prefix: impl Into<String>,
     ) -> Result<Self, redis::RedisError> {
         Ok(Self {
-            client: redis::Client::open(redis_url.as_ref())?,
+            connection: SharedRedisConnection::new(redis::Client::open(redis_url.as_ref())?),
             key_prefix: key_prefix.into(),
             acquire_script: redis::Script::new(CONCURRENT_ADMISSION_ACQUIRE_SCRIPT),
             release_script: redis::Script::new(CONCURRENT_ADMISSION_RELEASE_SCRIPT),
@@ -405,20 +471,19 @@ impl ConcurrentAdmissionStore for RedisConcurrentAdmissionStore {
         if limit == 0 {
             return Ok(());
         }
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
-        let result: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .acquire_script
             .key(redis_key)
             .arg(limit)
             .arg(CONCURRENT_ADMISSION_KEY_TTL_SECS)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        let result = match result {
+            Ok(value) => value,
+            Err(error) => return Err(self.connection.failed(error).await),
+        };
         if result < 0 {
             return Err(WebFrameworkError::rate_limit_exceeded(
                 "tenant concurrent request limit exceeded",
@@ -429,18 +494,17 @@ impl ConcurrentAdmissionStore for RedisConcurrentAdmissionStore {
     }
 
     async fn release(&self, key: &str) -> Result<(), WebFrameworkError> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(redis_error)?;
+        let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
-        let _: i64 = self
+        let result: Result<i64, redis::RedisError> = self
             .release_script
             .key(redis_key)
             .invoke_async(&mut conn)
-            .await
-            .map_err(redis_error)?;
+            .await;
+        match result {
+            Ok(_) => {}
+            Err(error) => return Err(self.connection.failed(error).await),
+        }
         Ok(())
     }
 }
@@ -499,7 +563,9 @@ mod tests {
     #[test]
     fn redis_keys_are_namespaced() {
         let store = RedisRateLimitStore {
-            client: redis::Client::open("redis://127.0.0.1/").expect("client"),
+            connection: SharedRedisConnection::new(
+                redis::Client::open("redis://127.0.0.1/").expect("client"),
+            ),
             key_prefix: "sdkwork".to_owned(),
             rate_limit_script: redis::Script::new(RATE_LIMIT_SCRIPT),
         };
@@ -509,7 +575,9 @@ mod tests {
     #[test]
     fn concurrent_admission_keys_are_namespaced() {
         let store = RedisConcurrentAdmissionStore {
-            client: redis::Client::open("redis://127.0.0.1/").expect("client"),
+            connection: SharedRedisConnection::new(
+                redis::Client::open("redis://127.0.0.1/").expect("client"),
+            ),
             key_prefix: "sdkwork".to_owned(),
             acquire_script: redis::Script::new(CONCURRENT_ADMISSION_ACQUIRE_SCRIPT),
             release_script: redis::Script::new(CONCURRENT_ADMISSION_RELEASE_SCRIPT),
@@ -520,14 +588,18 @@ mod tests {
     #[test]
     fn redis_stores_report_distributed_ha() {
         let rate_limit = RedisRateLimitStore {
-            client: redis::Client::open("redis://127.0.0.1/").expect("client"),
+            connection: SharedRedisConnection::new(
+                redis::Client::open("redis://127.0.0.1/").expect("client"),
+            ),
             key_prefix: "sdkwork".to_owned(),
             rate_limit_script: redis::Script::new(RATE_LIMIT_SCRIPT),
         };
         let idempotency =
             RedisIdempotencyStore::new("redis://127.0.0.1/", "sdkwork").expect("idempotency store");
         let admission = RedisConcurrentAdmissionStore {
-            client: redis::Client::open("redis://127.0.0.1/").expect("client"),
+            connection: SharedRedisConnection::new(
+                redis::Client::open("redis://127.0.0.1/").expect("client"),
+            ),
             key_prefix: "sdkwork".to_owned(),
             acquire_script: redis::Script::new(CONCURRENT_ADMISSION_ACQUIRE_SCRIPT),
             release_script: redis::Script::new(CONCURRENT_ADMISSION_RELEASE_SCRIPT),
@@ -597,8 +669,8 @@ mod tests {
         assert_eq!(allowed, max_requests as usize);
         assert_eq!(rejected, request_count - max_requests as usize);
         let mut conn = store
-            .client
-            .get_multiplexed_async_connection()
+            .connection
+            .get()
             .await
             .expect("connect to Redis for exactness assertion");
         let stored_count: usize = conn
