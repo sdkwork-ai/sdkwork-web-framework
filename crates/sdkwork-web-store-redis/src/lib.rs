@@ -22,6 +22,16 @@ const CONCURRENT_ADMISSION_KEY_TTL_SECS: u64 = 7_200;
 /// path, twice per request. Bounding the connect turns that stall into the same
 /// `dependency_unavailable` answer a refused connection already produces.
 const REDIS_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// How long one Redis command may take before the store reports it as
+/// unavailable.
+///
+/// A multiplexed connection has no response timeout of its own: a socket that
+/// stops answering parks the caller for as long as the TCP connection survives.
+/// On the rate-limit path that parks an authenticated request (and, on the
+/// invocation plane, a provider slot) with no ceiling. Bounding it turns the
+/// stall into the same `dependency_unavailable` answer a refused connection
+/// already produces, which callers can degrade from.
+const REDIS_COMMAND_TIMEOUT: Duration = Duration::from_millis(2_000);
 
 /// One lazily established multiplexed connection, shared by every check.
 ///
@@ -231,15 +241,30 @@ impl RedisRateLimitStore {
     ) -> Result<(), WebFrameworkError> {
         let mut conn = self.connection.get().await?;
         let redis_key = self.key(key);
-        let result: Result<i64, redis::RedisError> = self
-            .rate_limit_script
-            .key(redis_key)
+        // The invocation borrows the script for its lifetime; binding it before
+        // awaiting keeps the temporary alive across the `timeout`.
+        let mut invocation = self.rate_limit_script.key(redis_key);
+        invocation
             .arg(max_requests)
             .arg(window.as_secs().max(1) as i64)
             .arg(now_ms)
-            .arg(request_member)
-            .invoke_async(&mut conn)
-            .await;
+            .arg(request_member);
+        let result: Result<i64, redis::RedisError> = match tokio::time::timeout(
+            REDIS_COMMAND_TIMEOUT,
+            invocation.invoke_async(&mut conn),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // The socket is mid-command; do not reuse it.
+                self.connection.discard().await;
+                return Err(WebFrameworkError::dependency_unavailable(format!(
+                    "redis rate-limit command timed out after {} ms",
+                    REDIS_COMMAND_TIMEOUT.as_millis()
+                )));
+            }
+        };
         let result = match result {
             Ok(value) => value,
             Err(error) => return Err(self.connection.failed(error).await),
