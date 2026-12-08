@@ -413,6 +413,13 @@ where
     }
 
     pub fn build(self) -> WebFramework<R> {
+        // Applications that assemble the layer through the fluent builder
+        // instead of `service_router` still get the deployment's stored CORS
+        // policy when the process has a database; a host-provided source wins.
+        #[cfg(feature = "sqlx")]
+        {
+            let _ = sdkwork_web_store_sqlx::install_process_cors_policy_source();
+        }
         #[cfg(feature = "admin-api")]
         let route_manifest = if self.route_manifest.is_none() && self.admin_api_pool.is_some() {
             Some(HttpRouteManifest::new(

@@ -15,7 +15,10 @@ mod security_events;
 mod tenant_runtime;
 
 pub use audit::SqlxAuditEmitter;
-pub use cors_policy::SqlxCorsPolicySource;
+pub use cors_policy::{
+    install_process_cors_policy_source, SqlxCorsPolicySource, CORS_POLICY_CACHE_TTL_SECS,
+    CORS_POLICY_CHANGE_CHANNEL, CORS_POLICY_TENANT_SCOPE_ENV,
+};
 pub use idempotency::SqlxIdempotencyStore;
 pub use pool::WebStorePool;
 pub use rate_limit::SqlxRateLimitStore;
@@ -423,9 +426,28 @@ mod tests {
     #[tokio::test]
     async fn sqlx_cors_policy_source_resolves_tenant_overlay() {
         let pool = test_pool().await;
+        // Layer 3 is the deployment-scoped policy owned by `sdkwork-settings`.
         sqlx::query(
-            "INSERT INTO framework_cors_policy (tenant_id, environment, allow_all_origins, allowed_origins, allow_credentials) \
-             VALUES ('100001', 'prod', 0, '[\"https://app.example\"]', 1)",
+            "CREATE TABLE IF NOT EXISTS stg_cors_policy (\
+               id INTEGER PRIMARY KEY, tenant_id TEXT NOT NULL, environment TEXT NOT NULL, \
+               allow_all_origins INTEGER NOT NULL DEFAULT 0, \
+               allowed_origins TEXT NOT NULL DEFAULT '[]', \
+               allowed_methods TEXT NOT NULL DEFAULT '[]', \
+               allowed_headers TEXT NOT NULL DEFAULT '[]', \
+               expose_headers TEXT NOT NULL DEFAULT '[]', \
+               max_age_seconds INTEGER, \
+               allow_private_network INTEGER NOT NULL DEFAULT 0, \
+               allow_credentials INTEGER NOT NULL DEFAULT 1, \
+               version INTEGER NOT NULL DEFAULT 1, \
+               UNIQUE (tenant_id, environment))",
+        )
+        .execute(&pool)
+        .await
+        .expect("create policy table");
+        sqlx::query(
+            "INSERT INTO stg_cors_policy \
+             (id, tenant_id, environment, allow_all_origins, allowed_origins, allow_credentials, version) \
+             VALUES (1, '0', 'production', 0, '[\"https://app.example\"]', 1, 1)",
         )
         .execute(&pool)
         .await
@@ -433,7 +455,7 @@ mod tests {
         let source = SqlxCorsPolicySource::new_sqlite(pool);
         let policy = source
             .resolve(&sdkwork_web_core::CorsPolicyContext {
-                tenant_id: Some("100001".to_owned()),
+                tenant_id: Some("0".to_owned()),
                 environment: sdkwork_web_core::WebEnvironment::Prod,
                 api_surface: WebApiSurface::AppApi,
                 origin: Some("https://app.example".to_owned()),

@@ -14,7 +14,10 @@ name = "sdkwork_web_bootstrap"
 path = "src/lib.rs"
 
 [features]
-default = []
+# The stored CORS policy (CORS_SPEC §2 layer 3) is part of the secure defaults,
+# so every framework host gets the source installation hook by default. A host
+# that does not run a database simply installs nothing.
+default = ["sqlx"]
 redis = ["dep:sdkwork-web-store-redis", "dep:redis"]
 sqlx = ["dep:sdkwork-web-store-sqlx", "sdkwork-web-store-sqlx/postgres"]
 sqlx-sqlite = [

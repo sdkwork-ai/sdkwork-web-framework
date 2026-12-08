@@ -43,6 +43,8 @@ pub use crate::context_injection::{
     inject_web_request_context, inject_web_request_context_with_credentials, DomainContextInjector,
 };
 pub use crate::cors_policy::{
+    ensure_process_cors_policy_source, invalidate_process_cors_policy_cache, merge_cors_policies,
+    process_cors_policy_epoch, process_cors_policy_source, set_process_cors_policy_source,
     CorsPolicyContext, DynamicCorsPolicySource, NoOpDynamicCorsPolicySource,
 };
 pub use crate::error::{

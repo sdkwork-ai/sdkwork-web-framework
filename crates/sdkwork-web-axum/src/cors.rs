@@ -30,9 +30,17 @@ pub fn cors_layer_from_policy(policy: CorsPolicy) -> CanonicalCorsLayer {
         }
     }
     let allow_credentials = policy.allow_credentials;
+    let expose_headers = policy
+        .expose_headers
+        .iter()
+        .filter(|value| value.as_str() != "*")
+        .filter_map(|value| value.parse::<HeaderName>().ok())
+        .collect::<Vec<_>>();
+    let max_age = policy.max_age;
+    let allow_private_network = policy.allow_private_network;
     let origin_policy = policy;
 
-    CanonicalCorsLayer::new()
+    let mut layer = CanonicalCorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
             origin
                 .to_str()
@@ -41,7 +49,17 @@ pub fn cors_layer_from_policy(policy: CorsPolicy) -> CanonicalCorsLayer {
         }))
         .allow_methods(allowed_methods)
         .allow_headers(allowed_headers)
-        .allow_credentials(allow_credentials)
+        .allow_credentials(allow_credentials);
+    if !expose_headers.is_empty() {
+        layer = layer.expose_headers(expose_headers);
+    }
+    if let Some(max_age) = max_age {
+        layer = layer.max_age(std::time::Duration::from_secs(max_age));
+    }
+    if allow_private_network {
+        layer = layer.allow_private_network(true);
+    }
+    layer
 }
 
 #[cfg(test)]

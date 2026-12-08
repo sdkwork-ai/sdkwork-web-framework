@@ -37,6 +37,12 @@ pub struct CorsPolicy {
     /// `Access-Control-Expose-Headers` when non-empty).
     pub expose_headers: Vec<String>,
     pub allow_credentials: bool,
+    /// `Access-Control-Max-Age` for preflight caching. `None` leaves the
+    /// browser default (no explicit max-age).
+    pub max_age: Option<u64>,
+    /// Whether a preflight may opt into Private Network Access
+    /// (`Access-Control-Allow-Private-Network`).
+    pub allow_private_network: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -214,6 +220,8 @@ impl Default for CorsPolicy {
                 "retry-after".to_owned(),
             ],
             allow_credentials: true,
+            max_age: None,
+            allow_private_network: false,
         }
     }
 }

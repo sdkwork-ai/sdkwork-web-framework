@@ -92,6 +92,15 @@ impl ServiceRouterConfig {
 
 /// Mounts `/healthz`, `/readyz`, `/metrics`, and optional contract fallback on the supplied router.
 pub fn service_router(router: Router, config: ServiceRouterConfig) -> Router {
+    // Every SDKWork HTTP process mounts the infrastructure router, so this is
+    // the one place that can enable the deployment's stored CORS policy for any
+    // application without per-module wiring: when the process has a PostgreSQL
+    // database, install the shared source (and its change listener) once.
+    // Hosts that register their own source first keep it; this never overrides.
+    #[cfg(feature = "sqlx")]
+    {
+        let _ = sdkwork_web_store_sqlx::install_process_cors_policy_source();
+    }
     mount_infra_routes(router, config)
 }
 

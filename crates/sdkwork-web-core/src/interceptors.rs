@@ -217,7 +217,21 @@ where
                 ) {
                     return Ok(());
                 }
-                if runtime.optional_features.dynamic_cors_policy {
+                // The layer's own source wins when the host opted in
+                // (`dynamic_cors_policy`). Otherwise a dependency router that
+                // was assembled with its own static `SecurityPolicy` still
+                // consults the process-wide source the host registered, so an
+                // outer gateway and its embedded modules cannot disagree about
+                // an `Origin` (`WEB_FRAMEWORK_SPEC.md` §12). The overlay is
+                // merged onto this layer's static floor rather than replacing
+                // it, so a module never inherits an origin set it did not
+                // configure except for the deployment-wide additions.
+                let source = if runtime.optional_features.dynamic_cors_policy {
+                    Some(std::sync::Arc::clone(&runtime.dynamic_cors_policy_source))
+                } else {
+                    crate::cors_policy::process_cors_policy_source()
+                };
+                if let Some(source) = source {
                     let ctx = CorsPolicyContext {
                         tenant_id: state
                             .principal
@@ -227,8 +241,11 @@ where
                         api_surface: state.api_surface.clone(),
                         origin: state.origin.clone(),
                     };
-                    if let Some(overlay) = runtime.dynamic_cors_policy_source.resolve(&ctx).await? {
-                        state.resolved_cors = Some(overlay);
+                    if let Some(overlay) = source.resolve(&ctx).await? {
+                        state.resolved_cors = Some(crate::cors_policy::merge_cors_policies(
+                            &runtime.security_policy.cors,
+                            &overlay,
+                        ));
                     }
                 }
                 let cors = runtime.effective_cors(state);

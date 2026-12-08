@@ -63,6 +63,12 @@ impl<T: Clone> TtlCache<T> {
         let mut guard = self.entries.lock().expect("policy cache lock");
         guard.retain(|key, _| !key.starts_with(prefix));
     }
+
+    /// Drops every entry (used when the process-wide policy generation changes).
+    pub fn clear(&self) {
+        let mut guard = self.entries.lock().expect("policy cache lock");
+        guard.clear();
+    }
 }
 
 /// Shared invalidation handles for SQLx-backed dynamic policy overlays.
@@ -105,6 +111,8 @@ impl DynamicPolicyCaches {
 pub struct CachingDynamicCorsPolicySource {
     inner: Arc<dyn DynamicCorsPolicySource>,
     cache: Arc<TtlCache<Option<CorsPolicy>>>,
+    /// Process-wide policy generation this cache was populated from.
+    epoch: Mutex<u64>,
 }
 
 impl CachingDynamicCorsPolicySource {
@@ -112,7 +120,11 @@ impl CachingDynamicCorsPolicySource {
         inner: Arc<dyn DynamicCorsPolicySource>,
         cache: Arc<TtlCache<Option<CorsPolicy>>>,
     ) -> Self {
-        Self { inner, cache }
+        Self {
+            inner,
+            cache,
+            epoch: Mutex::new(crate::cors_policy::process_cors_policy_epoch()),
+        }
     }
 }
 
@@ -122,6 +134,17 @@ impl DynamicCorsPolicySource for CachingDynamicCorsPolicySource {
         &self,
         ctx: &CorsPolicyContext,
     ) -> Result<Option<CorsPolicy>, WebFrameworkError> {
+        let current_epoch = crate::cors_policy::process_cors_policy_epoch();
+        {
+            let mut guard = self
+                .epoch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *guard != current_epoch {
+                *guard = current_epoch;
+                self.cache.clear();
+            }
+        }
         let key = format!(
             "{}|{}|{:?}",
             ctx.tenant_scope(),
