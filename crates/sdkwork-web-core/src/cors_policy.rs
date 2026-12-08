@@ -171,7 +171,10 @@ pub fn merge_cors_policies(floor: &CorsPolicy, overlay: &CorsPolicy) -> CorsPoli
 
 fn merge_header_names(target: &mut Vec<String>, additions: &[String]) {
     for header in additions {
-        if !target.iter().any(|known| known.eq_ignore_ascii_case(header)) {
+        if !target
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(header))
+        {
             target.push(header.clone());
         }
     }

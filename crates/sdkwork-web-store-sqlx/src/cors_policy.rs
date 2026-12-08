@@ -122,8 +122,7 @@ fn overlay_policy(environment: &WebEnvironment, row: StoredPolicy) -> CorsPolicy
     CorsPolicy {
         // A production-like environment stays an exact-origin allowlist even if
         // a legacy row stored the wildcard.
-        allow_all_origins: row.allow_all_origins
-            && !matches!(environment, WebEnvironment::Prod),
+        allow_all_origins: row.allow_all_origins && !matches!(environment, WebEnvironment::Prod),
         allowed_origins: row.allowed_origins,
         allowed_methods: row
             .allowed_methods
@@ -157,7 +156,10 @@ impl DynamicCorsPolicySource for SqlxCorsPolicySource {
         match &self.pool {
             #[cfg(feature = "sqlite")]
             WebStorePool::Sqlite(pool) => {
-                let row = match sqlx::query_as::<_, (i64, String, String, String, String, Option<i32>, i64, i64)>(
+                let row = match sqlx::query_as::<
+                    _,
+                    (i64, String, String, String, String, Option<i32>, i64, i64),
+                >(
                     "SELECT allow_all_origins, allowed_origins, allowed_methods, \
                             allowed_headers, expose_headers, max_age_seconds, \
                             allow_private_network, allow_credentials \
@@ -219,7 +221,19 @@ impl DynamicCorsPolicySource for SqlxCorsPolicySource {
             }
             #[cfg(feature = "postgres")]
             WebStorePool::Postgres(pool) => {
-                let row = match sqlx::query_as::<_, (bool, String, String, String, String, Option<i32>, bool, bool)>(
+                let row = match sqlx::query_as::<
+                    _,
+                    (
+                        bool,
+                        String,
+                        String,
+                        String,
+                        String,
+                        Option<i32>,
+                        bool,
+                        bool,
+                    ),
+                >(
                     "SELECT allow_all_origins, allowed_origins::text, allowed_methods::text, \
                             allowed_headers::text, expose_headers::text, max_age_seconds, \
                             allow_private_network, allow_credentials \
