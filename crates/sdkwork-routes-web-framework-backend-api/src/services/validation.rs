@@ -55,6 +55,8 @@ pub fn validate_cors_upsert(body: &UpsertCorsPolicyRequest) -> Result<(), ApiPro
             allowed_headers: vec![],
             expose_headers: vec![],
             allow_credentials: body.allow_credentials,
+            max_age: None,
+            allow_private_network: false,
         }
         .validate_for_production()
         .map_err(ApiProblem::bad_request)?;
