@@ -249,22 +249,20 @@ impl RedisRateLimitStore {
             .arg(window.as_secs().max(1) as i64)
             .arg(now_ms)
             .arg(request_member);
-        let result: Result<i64, redis::RedisError> = match tokio::time::timeout(
-            REDIS_COMMAND_TIMEOUT,
-            invocation.invoke_async(&mut conn),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                // The socket is mid-command; do not reuse it.
-                self.connection.discard().await;
-                return Err(WebFrameworkError::dependency_unavailable(format!(
-                    "redis rate-limit command timed out after {} ms",
-                    REDIS_COMMAND_TIMEOUT.as_millis()
-                )));
-            }
-        };
+        let result: Result<i64, redis::RedisError> =
+            match tokio::time::timeout(REDIS_COMMAND_TIMEOUT, invocation.invoke_async(&mut conn))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    // The socket is mid-command; do not reuse it.
+                    self.connection.discard().await;
+                    return Err(WebFrameworkError::dependency_unavailable(format!(
+                        "redis rate-limit command timed out after {} ms",
+                        REDIS_COMMAND_TIMEOUT.as_millis()
+                    )));
+                }
+            };
         let result = match result {
             Ok(value) => value,
             Err(error) => return Err(self.connection.failed(error).await),
