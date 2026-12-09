@@ -234,7 +234,28 @@ impl DynamicTenantRuntimeProfileSource for CachingDynamicTenantRuntimeProfileSou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cors_policy::CorsPolicyContext;
     use crate::request_context::{WebApiSurface, WebEnvironment};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Tests that bump the process-wide policy epoch must not observe each
+    /// other's invalidation; the epoch is global by design.
+    static EPOCH_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct CountingCorsSource {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl DynamicCorsPolicySource for CountingCorsSource {
+        async fn resolve(
+            &self,
+            _ctx: &CorsPolicyContext,
+        ) -> Result<Option<CorsPolicy>, WebFrameworkError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
 
     #[test]
     fn ttl_cache_expires_entries() {
@@ -259,26 +280,9 @@ mod tests {
 
     #[tokio::test]
     async fn caching_cors_source_hits_inner_once_per_key() {
-        use crate::cors_policy::NoOpDynamicCorsPolicySource;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CountingSource {
-            calls: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl DynamicCorsPolicySource for CountingSource {
-            async fn resolve(
-                &self,
-                _ctx: &CorsPolicyContext,
-            ) -> Result<Option<CorsPolicy>, WebFrameworkError> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                Ok(None)
-            }
-        }
-
+        let _guard = EPOCH_TESTS.lock().await;
         let cache = Arc::new(TtlCache::new(Duration::from_secs(60)));
-        let inner = Arc::new(CountingSource {
+        let inner = Arc::new(CountingCorsSource {
             calls: AtomicUsize::new(0),
         });
         let source = CachingDynamicCorsPolicySource::new(inner.clone(), cache);
@@ -291,6 +295,48 @@ mod tests {
         source.resolve(&ctx).await.expect("first");
         source.resolve(&ctx).await.expect("second");
         assert_eq!(1, inner.calls.load(Ordering::SeqCst));
-        let _ = NoOpDynamicCorsPolicySource;
+    }
+
+    /// A save must reach every instance immediately, not after the TTL window.
+    ///
+    /// The change listener calls `invalidate_process_cors_policy_cache()` when
+    /// PostgreSQL delivers `sdkwork_cors_policy_changed`; the cache compares the
+    /// process epoch on every resolve, so the next request after the
+    /// notification re-reads the row while the 60s TTL is still valid.
+    #[tokio::test]
+    async fn caching_cors_source_invalidates_immediately_on_epoch_change() {
+        let _guard = EPOCH_TESTS.lock().await;
+        let cache = Arc::new(TtlCache::new(Duration::from_secs(300)));
+        let inner = Arc::new(CountingCorsSource {
+            calls: AtomicUsize::new(0),
+        });
+        let source = CachingDynamicCorsPolicySource::new(inner.clone(), cache);
+        let ctx = CorsPolicyContext {
+            tenant_id: Some("100001".to_owned()),
+            environment: WebEnvironment::Prod,
+            api_surface: WebApiSurface::AppApi,
+            origin: None,
+        };
+
+        source
+            .resolve(&ctx)
+            .await
+            .expect("first resolve reads the store");
+        source
+            .resolve(&ctx)
+            .await
+            .expect("second resolve is cached");
+        assert_eq!(1, inner.calls.load(Ordering::SeqCst));
+
+        crate::cors_policy::invalidate_process_cors_policy_cache();
+        source
+            .resolve(&ctx)
+            .await
+            .expect("resolve after the change notification");
+        assert_eq!(
+            2,
+            inner.calls.load(Ordering::SeqCst),
+            "a change notification must re-read the store without waiting for the TTL"
+        );
     }
 }

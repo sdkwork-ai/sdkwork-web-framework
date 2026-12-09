@@ -104,6 +104,12 @@ fn tenant_scope() -> String {
 /// The console writes the canonical lifecycle label; the pipeline resolves
 /// `prod` / `test` / `dev`. Both spellings (and the staging/demo deployments
 /// that share a posture) are accepted so an existing row stays effective.
+/// Row precedence for one pipeline environment.
+///
+/// The canonical lifecycle label always wins over an alias, and the aliases
+/// keep their declared order. Without this, a `staging` row that happens to
+/// carry a higher `version` would override the `production` row on a
+/// production instance — an alias must never outrank the row it aliases.
 fn environment_candidates(environment: &WebEnvironment) -> Vec<String> {
     let values: &[&str] = match environment {
         WebEnvironment::Prod => &["production", "prod", "staging", "live"],
@@ -165,7 +171,12 @@ impl DynamicCorsPolicySource for SqlxCorsPolicySource {
                             allow_private_network, allow_credentials \
                      FROM stg_cors_policy WHERE tenant_id IN (?, '0') \
                      AND environment IN (?, ?, ?, ?) \
-                     ORDER BY (tenant_id = ?) DESC, version DESC LIMIT 1",
+                     ORDER BY (tenant_id = ?) DESC, \
+                              CASE environment \
+                                  WHEN ? THEN 0 WHEN ? THEN 1 WHEN ? THEN 2 ELSE 3 \
+                              END, \
+                              version DESC \
+                     LIMIT 1",
                 )
                 .bind(scope.as_str())
                 .bind(&candidates[0])
@@ -173,6 +184,9 @@ impl DynamicCorsPolicySource for SqlxCorsPolicySource {
                 .bind(&candidates[2])
                 .bind(&candidates[3])
                 .bind(scope.as_str())
+                .bind(&candidates[0])
+                .bind(&candidates[1])
+                .bind(&candidates[2])
                 .fetch_optional(pool)
                 .await
                 {
@@ -239,7 +253,10 @@ impl DynamicCorsPolicySource for SqlxCorsPolicySource {
                             allow_private_network, allow_credentials \
                      FROM stg_cors_policy WHERE tenant_id IN ($1, '0') \
                      AND environment = ANY($2) \
-                     ORDER BY (tenant_id = $1) DESC, version DESC LIMIT 1",
+                     ORDER BY (tenant_id = $1) DESC, \
+                              array_position($2::text[], environment), \
+                              version DESC \
+                     LIMIT 1",
                 )
                 .bind(scope.as_str())
                 .bind(candidates)
@@ -386,4 +403,211 @@ fn spawn_change_listener(pool: sqlx::PgPool) {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "sqlite")]
+    mod sqlite {
+        use super::*;
+        use sdkwork_web_core::request_context::WebApiSurface;
+        use sdkwork_web_core::WebEnvironment;
+
+        async fn seeded_pool() -> sqlx::SqlitePool {
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .expect("sqlite memory database");
+            sqlx::query(
+                "CREATE TABLE stg_cors_policy (\
+                    tenant_id TEXT NOT NULL,\
+                    environment TEXT NOT NULL,\
+                    allow_all_origins INTEGER NOT NULL DEFAULT 0,\
+                    allowed_origins TEXT NOT NULL DEFAULT '[]',\
+                    allowed_methods TEXT NOT NULL DEFAULT '[]',\
+                    allowed_headers TEXT NOT NULL DEFAULT '[]',\
+                    expose_headers TEXT NOT NULL DEFAULT '[]',\
+                    max_age_seconds INTEGER,\
+                    allow_private_network INTEGER NOT NULL DEFAULT 0,\
+                    allow_credentials INTEGER NOT NULL DEFAULT 1,\
+                    version INTEGER NOT NULL DEFAULT 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("create policy table");
+            for (environment, origins, version) in [
+                ("production", "[\"https://prod.example.com\"]", 1_i64),
+                ("staging", "[\"https://staging.example.com\"]", 9_i64),
+            ] {
+                sqlx::query(
+                    "INSERT INTO stg_cors_policy (tenant_id, environment, allowed_origins, version) \
+                     VALUES ('0', ?, ?, ?)",
+                )
+                .bind(environment)
+                .bind(origins)
+                .bind(version)
+                .execute(&pool)
+                .await
+                .expect("seed policy row");
+            }
+            pool
+        }
+
+        #[tokio::test]
+        async fn canonical_environment_outranks_an_alias_with_a_higher_version() {
+            let source = SqlxCorsPolicySource::new_sqlite(seeded_pool().await);
+            let ctx = CorsPolicyContext {
+                tenant_id: Some("0".to_owned()),
+                environment: WebEnvironment::Prod,
+                api_surface: WebApiSurface::AppApi,
+                origin: None,
+            };
+            let resolved = source
+                .resolve(&ctx)
+                .await
+                .expect("resolve")
+                .expect("policy row");
+            assert_eq!(
+                vec!["https://prod.example.com".to_owned()],
+                resolved.allowed_origins,
+                "a staging alias must never outrank the production row"
+            );
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    mod postgres {
+        use super::*;
+        use sdkwork_web_core::cors_policy::{
+            invalidate_process_cors_policy_cache, CorsPolicyContext,
+        };
+        use sdkwork_web_core::request_context::WebApiSurface;
+        use sdkwork_web_core::{
+            CachingDynamicCorsPolicySource, DynamicPolicyCaches, WebEnvironment,
+        };
+        use std::time::{Duration, Instant};
+
+        /// `LISTEN`/`NOTIFY` propagation, the exact multi-process mechanism.
+        ///
+        /// Two instances each own a listener and a cache; this test drives one
+        /// source whose cache is primed with the old row, saves a new row, and
+        /// publishes the change notification. The cache must re-read the row
+        /// immediately even though its TTL is 300 seconds, which is what makes
+        /// every gateway/edge replica converge without waiting for the window.
+        #[tokio::test]
+        #[ignore = "requires SDKWORK_CORS_SMOKE_DATABASE_URL"]
+        async fn postgres_notification_refreshes_the_cached_policy_immediately() {
+            let url = std::env::var("SDKWORK_CORS_SMOKE_DATABASE_URL")
+                .expect("SDKWORK_CORS_SMOKE_DATABASE_URL must point at a scratch database");
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3)
+                .connect(&url)
+                .await
+                .expect("connect");
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS stg_cors_policy (\
+                    id BIGINT PRIMARY KEY,\
+                    tenant_id TEXT NOT NULL,\
+                    environment TEXT NOT NULL,\
+                    allow_all_origins BOOLEAN NOT NULL DEFAULT FALSE,\
+                    allowed_origins JSONB NOT NULL DEFAULT '[]'::jsonb,\
+                    allowed_methods JSONB NOT NULL DEFAULT '[]'::jsonb,\
+                    allowed_headers JSONB NOT NULL DEFAULT '[]'::jsonb,\
+                    expose_headers JSONB NOT NULL DEFAULT '[]'::jsonb,\
+                    max_age_seconds INTEGER,\
+                    allow_private_network BOOLEAN NOT NULL DEFAULT FALSE,\
+                    allow_credentials BOOLEAN NOT NULL DEFAULT TRUE,\
+                    version BIGINT NOT NULL DEFAULT 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("create table");
+            sqlx::query("DELETE FROM stg_cors_policy WHERE id = 990001")
+                .execute(&pool)
+                .await
+                .expect("cleanup id");
+            sqlx::query(
+                "DELETE FROM stg_cors_policy WHERE tenant_id = '0' AND environment = 'production'",
+            )
+            .execute(&pool)
+            .await
+            .expect("cleanup row");
+            sqlx::query(
+                "INSERT INTO stg_cors_policy (id, tenant_id, environment, allowed_origins, version) \
+                 VALUES (990001, '0', 'production', '[\"https://before.example.com\"]'::jsonb, 1)",
+            )
+            .execute(&pool)
+            .await
+            .expect("seed row");
+
+            let caches = DynamicPolicyCaches::new(Duration::from_secs(300));
+            let source = CachingDynamicCorsPolicySource::new(
+                Arc::new(SqlxCorsPolicySource::new_postgres(pool.clone())),
+                caches.cors(),
+            );
+            let ctx = CorsPolicyContext {
+                tenant_id: Some("0".to_owned()),
+                environment: WebEnvironment::Prod,
+                api_surface: WebApiSurface::AppApi,
+                origin: None,
+            };
+            let before = source.resolve(&ctx).await.expect("resolve").expect("row");
+            assert_eq!(
+                vec!["https://before.example.com".to_owned()],
+                before.allowed_origins
+            );
+
+            let mut listener = sqlx::postgres::PgListener::connect_with(&pool)
+                .await
+                .expect("listener");
+            listener
+                .listen(CORS_POLICY_CHANGE_CHANNEL)
+                .await
+                .expect("listen");
+            let listener_task = tokio::spawn(async move {
+                let _ = listener.recv().await;
+                invalidate_process_cors_policy_cache();
+            });
+
+            sqlx::query(
+                "UPDATE stg_cors_policy \
+                 SET allowed_origins = '[\"https://after.example.com\"]'::jsonb, version = 2 \
+                 WHERE id = 990001",
+            )
+            .execute(&pool)
+            .await
+            .expect("save row");
+            sqlx::query("SELECT pg_notify($1, '2')")
+                .bind(CORS_POLICY_CHANGE_CHANNEL)
+                .execute(&pool)
+                .await
+                .expect("notify");
+
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs(5);
+            let mut refreshed = false;
+            while Instant::now() < deadline {
+                let resolved = source.resolve(&ctx).await.expect("resolve").expect("row");
+                if resolved.allowed_origins == vec!["https://after.example.com".to_owned()] {
+                    refreshed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            listener_task.abort();
+            assert!(refreshed, "the notification must refresh the cached policy");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the refresh must not wait for the 300s TTL"
+            );
+
+            sqlx::query("DELETE FROM stg_cors_policy WHERE id = 990001")
+                .execute(&pool)
+                .await
+                .expect("cleanup");
+        }
+    }
 }
