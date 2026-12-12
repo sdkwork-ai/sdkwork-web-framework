@@ -73,7 +73,6 @@ pub fn init_otel_tracing(
         .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
         .build();
     let tracer = provider.tracer(service_name.to_owned());
-    let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
     let (error_log_layer, error_log_error) = crate::tracing_init::error_log_layer();
     match error_log_layer {
         Some(layer) => {
@@ -84,7 +83,7 @@ pub fn init_otel_tracing(
                     tracing_subscriber::fmt::layer()
                         .fmt_fields(crate::tracing_init::RedactingFormatFields),
                 )
-                .with(telemetry)
+                .with(tracing_opentelemetry::layer().with_tracer(tracer.clone()))
                 .try_init()?;
         }
         None => {
@@ -94,7 +93,7 @@ pub fn init_otel_tracing(
                     tracing_subscriber::fmt::layer()
                         .fmt_fields(crate::tracing_init::RedactingFormatFields),
                 )
-                .with(telemetry)
+                .with(tracing_opentelemetry::layer().with_tracer(tracer.clone()))
                 .try_init()?;
         }
     }
