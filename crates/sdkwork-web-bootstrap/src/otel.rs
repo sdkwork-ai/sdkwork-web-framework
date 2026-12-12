@@ -74,13 +74,36 @@ pub fn init_otel_tracing(
         .build();
     let tracer = provider.tracer(service_name.to_owned());
     let telemetry = tracing_opentelemetry::layer().with_tracer(tracer);
-    tracing_subscriber::registry()
-        .with(EnvFilter::from_default_env())
-        .with(
-            tracing_subscriber::fmt::layer().fmt_fields(crate::tracing_init::RedactingFormatFields),
-        )
-        .with(telemetry)
-        .try_init()?;
+    let (error_log_layer, error_log_error) = crate::tracing_init::error_log_layer();
+    match error_log_layer {
+        Some(layer) => {
+            tracing_subscriber::registry()
+                .with(layer)
+                .with(EnvFilter::from_default_env())
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .fmt_fields(crate::tracing_init::RedactingFormatFields),
+                )
+                .with(telemetry)
+                .try_init()?;
+        }
+        None => {
+            tracing_subscriber::registry()
+                .with(EnvFilter::from_default_env())
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .fmt_fields(crate::tracing_init::RedactingFormatFields),
+                )
+                .with(telemetry)
+                .try_init()?;
+        }
+    }
+    if let Some(error) = error_log_error {
+        tracing::warn!(
+            error = %error,
+            "dedicated error log sink is unavailable; stdout/stderr logging remains active"
+        );
+    }
     Ok(())
 }
 

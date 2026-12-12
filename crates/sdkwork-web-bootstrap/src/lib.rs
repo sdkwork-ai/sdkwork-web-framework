@@ -5,6 +5,7 @@ mod admin_api;
 mod api_assembly;
 mod catalog_cache;
 mod env_config;
+mod error_log;
 mod fallback;
 mod framework;
 mod health;
@@ -47,6 +48,11 @@ pub use env_config::{
     SHARED_CORS_CONSOLE_HOST_LABELS_ENV_KEY, SHARED_CORS_CONSOLE_HOST_SCHEMES_ENV_KEY,
     SHARED_CORS_CONSOLE_HOST_SUFFIX_ENV_KEY, SHARED_CORS_SUBDOMAIN_BASE_DOMAINS_ENV_KEY,
     SHARED_CORS_SUBDOMAIN_SCHEMES_ENV_KEY, SHARED_REGION_CODE_ENV_KEY,
+};
+pub use error_log::{
+    build_error_log_layer, default_application_code, log_directory_env_key,
+    resolve_error_log_directory, sanitize_application_code, ErrorLogConfig, ErrorLogError,
+    ERROR_LOG_FILE_NAME,
 };
 pub use fallback::{contract_fallback_handler, ContractFallbackConfig};
 pub use framework::{WebFramework, WebFrameworkBuilder};
