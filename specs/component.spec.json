@@ -10,23 +10,78 @@
     "domain": "platform",
     "capability": "web-framework",
     "status": "production-aligned",
-    "languages": ["rust"],
+    "languages": [
+      "rust"
+    ],
     "generated": false,
     "private": false
   },
   "canonicalSpecs": [
-    { "file": "WEB_FRAMEWORK_STANDARD.md", "path": "specs/WEB_FRAMEWORK_STANDARD.md", "purpose": "Framework-local standard (narrows root specs)." },
-    { "file": "WEB_FRAMEWORK_SPEC.md", "path": "../../sdkwork-specs/WEB_FRAMEWORK_SPEC.md", "purpose": "L0 web framework standard." },
-    { "file": "API_SPEC.md", "path": "../../sdkwork-specs/API_SPEC.md", "purpose": "HTTP contract §10 request context." },
-    { "file": "WEB_BACKEND_SPEC.md", "path": "../../sdkwork-specs/WEB_BACKEND_SPEC.md", "purpose": "Handler/service layering." },
-    { "file": "SECURITY_SPEC.md", "path": "../../sdkwork-specs/SECURITY_SPEC.md", "purpose": "Security interceptor baseline." },
-    { "file": "OBSERVABILITY_SPEC.md", "path": "../../sdkwork-specs/OBSERVABILITY_SPEC.md", "purpose": "Logs, metrics, correlation." },
-    { "file": "RUST_CODE_SPEC.md", "path": "../../sdkwork-specs/RUST_CODE_SPEC.md", "purpose": "Rust implementation rules." },
-    { "file": "CODE_STYLE_SPEC.md", "path": "../../sdkwork-specs/CODE_STYLE_SPEC.md", "purpose": "Cross-language code style." },
-    { "file": "NAMING_SPEC.md", "path": "../../sdkwork-specs/NAMING_SPEC.md", "purpose": "Naming conventions." },
-    { "file": "TEST_SPEC.md", "path": "../../sdkwork-specs/TEST_SPEC.md", "purpose": "Verification expectations." },
-    { "file": "QUALITY_GATE_SPEC.md", "path": "../../sdkwork-specs/QUALITY_GATE_SPEC.md", "purpose": "Release gate evidence." },
-    { "file": "DEPLOYMENT_SPEC.md", "path": "../../sdkwork-specs/DEPLOYMENT_SPEC.md", "purpose": "Deployment profiles." }
+    {
+      "file": "WEB_FRAMEWORK_STANDARD.md",
+      "path": "specs/WEB_FRAMEWORK_STANDARD.md",
+      "purpose": "Framework-local standard (narrows root specs)."
+    },
+    {
+      "file": "WEB_FRAMEWORK_SPEC.md",
+      "path": "../../sdkwork-specs/WEB_FRAMEWORK_SPEC.md",
+      "purpose": "L0 web framework standard."
+    },
+    {
+      "file": "API_SPEC.md",
+      "path": "../../sdkwork-specs/API_SPEC.md",
+      "purpose": "HTTP contract §10 request context."
+    },
+    {
+      "file": "WEB_BACKEND_SPEC.md",
+      "path": "../../sdkwork-specs/WEB_BACKEND_SPEC.md",
+      "purpose": "Handler/service layering."
+    },
+    {
+      "file": "SECURITY_SPEC.md",
+      "path": "../../sdkwork-specs/SECURITY_SPEC.md",
+      "purpose": "Security interceptor baseline."
+    },
+    {
+      "file": "OBSERVABILITY_SPEC.md",
+      "path": "../../sdkwork-specs/OBSERVABILITY_SPEC.md",
+      "purpose": "Logs, metrics, correlation."
+    },
+    {
+      "file": "RUST_CODE_SPEC.md",
+      "path": "../../sdkwork-specs/RUST_CODE_SPEC.md",
+      "purpose": "Rust implementation rules."
+    },
+    {
+      "file": "CODE_STYLE_SPEC.md",
+      "path": "../../sdkwork-specs/CODE_STYLE_SPEC.md",
+      "purpose": "Cross-language code style."
+    },
+    {
+      "file": "NAMING_SPEC.md",
+      "path": "../../sdkwork-specs/NAMING_SPEC.md",
+      "purpose": "Naming conventions."
+    },
+    {
+      "file": "TEST_SPEC.md",
+      "path": "../../sdkwork-specs/TEST_SPEC.md",
+      "purpose": "Verification expectations."
+    },
+    {
+      "file": "QUALITY_GATE_SPEC.md",
+      "path": "../../sdkwork-specs/QUALITY_GATE_SPEC.md",
+      "purpose": "Release gate evidence."
+    },
+    {
+      "file": "DEPLOYMENT_SPEC.md",
+      "path": "../../sdkwork-specs/DEPLOYMENT_SPEC.md",
+      "purpose": "Deployment profiles."
+    },
+    {
+      "file": "CERTIFICATE_SPEC.md",
+      "path": "../sdkwork-specs/CERTIFICATE_SPEC.md",
+      "purpose": "Certificate inventory, wildcard coverage key, issuance, renewal, and TLS serving rules."
+    }
   ],
   "contracts": {
     "requestContextFramework": {
@@ -36,7 +91,12 @@
       "standardDocument": "specs/WEB_FRAMEWORK_STANDARD.md",
       "capabilityMatrix": "specs/web-framework-capability.matrix.json"
     },
-    "apiSurfaces": ["open-api", "app-api", "backend-api", "internal-api"],
+    "apiSurfaces": [
+      "open-api",
+      "app-api",
+      "backend-api",
+      "internal-api"
+    ],
     "extensionTraits": [
       "WebRequestContextResolver",
       "AuthorizationPolicy",
