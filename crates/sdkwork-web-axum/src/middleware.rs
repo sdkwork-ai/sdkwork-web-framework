@@ -417,15 +417,28 @@ where
     // manifest, so authentication, authorization, and metrics stay owned by
     // the outer pipeline. Standalone deployments never see a pre-classified
     // context (`api_surface == Unknown`), so their full pipeline is preserved.
-    if request
+    let preclassified_context = request
         .extensions()
         .get::<WebRequestContext>()
-        .map(|context| context.api_surface != WebApiSurface::Unknown)
-        .unwrap_or(false)
-    {
+        .filter(|context| context.api_surface != WebApiSurface::Unknown)
+        .cloned();
+    if let Some(context) = preclassified_context {
         // A composed host already authenticated this request; its pipeline
         // installed the caller carrier in the extensions. Keep the request-scoped
         // accessor populated for this module's handlers too.
+        //
+        // Skipping the interceptor chain must not skip this module's own domain
+        // context injectors. Authentication, authorization, and surface
+        // classification belong to the composed host, but the domain projection
+        // is module-owned: no host can construct another owner's domain context
+        // type. A module layer that skipped its injectors made every handler
+        // extracting its own context extension fail closed with
+        // `401`/`authenticated <surface> request context is required` even for a
+        // perfectly valid session. Injection only reads the already-resolved
+        // context and writes request extensions, so re-running it is idempotent.
+        for injector in &layer.runtime.domain_injectors {
+            injector.inject(&mut request, &context);
+        }
         let caller = request
             .extensions()
             .get::<CallerCredentials>()

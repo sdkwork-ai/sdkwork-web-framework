@@ -2,6 +2,7 @@
 
 use axum::body::{to_bytes, Body};
 use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::Extension;
 use axum::extract::Query;
 use axum::http::Request;
 use axum::response::Response;
@@ -11,10 +12,10 @@ use sdkwork_web_axum::{
     run_websocket_session, with_web_request_context, WebFrameworkLayer, WebSocketUpgradeLayer,
 };
 use sdkwork_web_core::{
-    CorsPolicy, DefaultWebRequestContextResolver, EnforcePrincipalTenantIsolationPolicy,
-    HttpMethod, HttpRoute, HttpRouteManifest, SecurityPolicy, WebRequestContext,
-    WebRequestContextProfile, WebSocketCallInterceptorChain, WebSocketCallRuntime,
-    WebSocketSession, SDKWORK_TRACE_ID_HEADER,
+    encode_unsigned_test_jwt, CorsPolicy, DefaultWebRequestContextResolver, DomainContextInjector,
+    EnforcePrincipalTenantIsolationPolicy, HttpMethod, HttpRoute, HttpRouteManifest,
+    SecurityPolicy, WebRequestContext, WebRequestContextProfile, WebSocketCallInterceptorChain,
+    WebSocketCallRuntime, WebSocketSession, SDKWORK_TRACE_ID_HEADER,
 };
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -675,4 +676,112 @@ async fn prompt_sized_json_body_reaches_the_handler_intact() {
             "handler saw a different byte count (declared={declared:?})"
         );
     }
+}
+
+/// Domain context a dependency module owns but a composed host cannot build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NestedModuleRequestContext {
+    tenant_id: String,
+}
+
+struct NestedModuleContextInjector;
+
+impl DomainContextInjector for NestedModuleContextInjector {
+    fn inject(&self, request: &mut axum::extract::Request, context: &WebRequestContext) {
+        if let Some(principal) = context.principal.as_ref() {
+            request.extensions_mut().insert(NestedModuleRequestContext {
+                tenant_id: principal.tenant_id().to_owned(),
+            });
+        }
+    }
+}
+
+async fn require_nested_module_context(
+    context: Option<Extension<NestedModuleRequestContext>>,
+) -> Result<String, axum::http::StatusCode> {
+    let Extension(context) = context.ok_or(axum::http::StatusCode::UNAUTHORIZED)?;
+    Ok(context.tenant_id)
+}
+
+/// A module layer nested under a composed host keeps installing its own domain
+/// context.
+///
+/// The composed host owns surface classification and authentication, so a
+/// module whose layer sees the host's resolved context must not re-run the
+/// interceptor chain. Skipping the chain must not skip the module's
+/// `DomainContextInjector` too: the host cannot build another owner's domain
+/// projection, and every handler extracting that extension would otherwise
+/// fail closed with `401` (`authenticated <surface> request context is
+/// required`) for a perfectly valid session — the failure reported for
+/// `GET /backend/v3/api/memory/spaces` on the platform gateway.
+#[tokio::test]
+async fn nested_module_layer_installs_its_domain_context_under_a_composed_host() {
+    let manifest = HttpRouteManifest::new(&[HttpRoute::dual_token(
+        HttpMethod::Get,
+        "/backend/v3/api/memory/spaces",
+        "memory",
+        "spaces.list",
+    )]);
+    let auth_token = encode_unsigned_test_jwt(serde_json::json!({
+        "token_type": "auth",
+        "tenant_id": "100001",
+        "organization_id": "0",
+        "login_scope": "TENANT",
+        "user_id": "1",
+        "session_id": "session-1",
+        "app_id": "cloudrouter",
+        "auth_level": "password"
+    }));
+    let access_token = encode_unsigned_test_jwt(serde_json::json!({
+        "token_type": "access",
+        "tenant_id": "100001",
+        "organization_id": "0",
+        "login_scope": "TENANT",
+        "user_id": "1",
+        "session_id": "session-1",
+        "app_id": "cloudrouter",
+        "environment": "prod",
+        "deployment_mode": "saas"
+    }));
+
+    // Inner module: its framework layer owns the domain injector, exactly like
+    // a dependency surface mounted inside the Cloud Router backend router.
+    let module_layer = WebFrameworkLayer::new(DefaultWebRequestContextResolver::default())
+        .with_route_manifest(manifest.clone())
+        .with_domain_injector(Arc::new(NestedModuleContextInjector));
+    let module_router = with_web_request_context(
+        Router::new().route(
+            "/backend/v3/api/memory/spaces",
+            get(require_nested_module_context),
+        ),
+        module_layer,
+    );
+
+    // Outer host: the composed host installs the single authenticated pipeline
+    // and installs no dependency-owned domain injector of its own.
+    let host_layer = WebFrameworkLayer::new(DefaultWebRequestContextResolver::default())
+        .with_route_manifest(manifest);
+    let app = with_web_request_context(module_router, host_layer);
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/backend/v3/api/memory/spaces")
+                .header("authorization", format!("Bearer {auth_token}"))
+                .header("access-token", access_token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("response");
+
+    assert_eq!(
+        axum::http::StatusCode::OK,
+        response.status(),
+        "the nested module handler must receive its domain context"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!("100001", String::from_utf8(body.to_vec()).expect("utf8"));
 }
