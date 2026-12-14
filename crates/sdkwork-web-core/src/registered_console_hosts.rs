@@ -59,6 +59,7 @@ pub const SHARED_CORS_CONSOLE_HOST_BASE_DOMAINS_ENV_KEY: &str =
 /// `<label><environment-suffix>.<base-domain>` for each entry.
 pub const SDKWORK_REGISTERED_SERVICE_BASE_DOMAINS: &[&str] = &[
     "sdkwork.com",
+    "aidaxuesheng.com",
     "birdcoder.com",
     "dtupay.com",
     "noaper.com",
