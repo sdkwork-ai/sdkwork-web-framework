@@ -25,8 +25,8 @@
   },
   "dependencies": {
     "@sdkwork/iam-credential-entry": "workspace:*",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
+    "react": "catalog:",
+    "react-dom": "catalog:",
     "@sdkwork/sdk-common": "workspace:*"
   },
   "devDependencies": {
