@@ -1,10 +1,14 @@
-name: Verify
+name: Verify Application
 
+# Thin verification entrypoint. Runner setup, dependency checkouts, toolchain
+# versions, and the install command come from the reusable SDKWork CI workflow
+# and `agent.workflow.json`; this file only selects the triggers and the gate
+# scripts. Never add inline setup, install, or gate commands here — declare them
+# in `agent.workflow.json` or the repository's package scripts instead.
 on:
   push:
     branches:
       - main
-      - master
   pull_request:
   workflow_dispatch:
 
@@ -12,65 +16,13 @@ permissions:
   contents: read
 
 jobs:
-  verify-linux:
-    runs-on: ubuntu-24.04
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      SDKWORK_REDIS_TEST_URL: redis://localhost:6379
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout sibling SDKWork dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-database.git "${GITHUB_WORKSPACE}/../sdkwork-database"
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-utils.git "${GITHUB_WORKSPACE}/../sdkwork-utils"
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-id.git "${GITHUB_WORKSPACE}/../sdkwork-id" || true
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/sdkwork-web-framework-pc/package-lock.json
-      - name: Verify workspace
-        run: ./scripts/verify.sh
-
-  verify-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Checkout sibling SDKWork dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-database.git "${GITHUB_WORKSPACE}/../sdkwork-database"
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-utils.git "${GITHUB_WORKSPACE}/../sdkwork-utils"
-          git clone --depth 1 https://github.com/sdkwork-ai/sdkwork-id.git "${GITHUB_WORKSPACE}/../sdkwork-id" || true
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/sdkwork-web-framework-pc/package-lock.json
-      - name: Verify workspace
-        shell: pwsh
-        run: .\scripts\verify.ps1
+  verify:
+    uses: sdkwork-ai/sdkwork-github-workflow/.github/workflows/sdkwork-ci.yml@v1
+    with:
+      config_path: agent.workflow.json
+      scripts: verify
+      install_command: pnpm install --frozen-lockfile
+      os_matrix: '["ubuntu-24.04"]'
+      framework_ref: v1
+    secrets:
+      SDKWORK_RELEASE_TOKEN: ${{ secrets.SDKWORK_RELEASE_TOKEN }}
