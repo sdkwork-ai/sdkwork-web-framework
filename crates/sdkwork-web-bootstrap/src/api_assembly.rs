@@ -579,6 +579,9 @@ pub struct ComposedApiAssembly {
 
 /// A selected API profile after its complete contribution has been bound to one HTTP host.
 pub struct HostedApiAssembly {
+    /// Fixed public resource routes outside credential middleware. These are
+    /// assembled by the owner, not operation paths supplied by the caller.
+    pub anonymous_router: Router,
     pub owners: Vec<&'static str>,
     pub router: Router,
     pub route_manifest: HttpRouteManifest,
@@ -666,6 +669,7 @@ impl ComposedApiAssembly {
         let Self {
             owners,
             router,
+
             route_manifest,
             openapi,
             public_documents,
@@ -698,6 +702,7 @@ impl ComposedApiAssembly {
         let router = framework.mount_process_routes(router);
 
         HostedApiAssembly {
+            anonymous_router: Router::new(),
             owners,
             router,
             route_manifest,
@@ -706,6 +711,18 @@ impl ComposedApiAssembly {
             domain_context_injectors,
             readiness_check,
         }
+    }
+
+    /// Merge fixed public resource routes only after the Web Framework owns
+    /// context, CORS, error and request infrastructure. No operator fallback
+    /// or authentication handler is applied to these routes.
+    pub fn with_anonymous_routes<R>(self, framework: WebFrameworkBuilder<R>, public: Router) -> HostedApiAssembly
+    where
+        R: WebRequestContextResolver + Clone + Any,
+    {
+        let mut hosted = self.into_hosted(framework);
+        hosted.anonymous_router = public;
+        hosted
     }
 }
 
