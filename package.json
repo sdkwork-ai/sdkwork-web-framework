@@ -44,10 +44,5 @@
       "default": "./src/index.ts"
     }
   },
-  "pnpm": {
-    "overrides": {
-      "react": "19.3.1",
-      "react-dom": "19.3.1"
-    }
-  }
+  "packageManager": "pnpm@12.29.0"
 }

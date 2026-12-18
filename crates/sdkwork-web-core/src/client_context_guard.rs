@@ -24,6 +24,58 @@ fn allows_login_context_organization_selector(path: &str, key: &str) -> bool {
         && normalize_selector_key(key) == "organizationid"
 }
 
+/// Whether a team-seat command may carry its target member id as `userId`.
+///
+/// A commercial team-seat command acts on one selected organization member.
+/// `userId` there is a **target resource identifier** (the membership store
+/// authorizes it against the caller's live IAM management scope and the
+/// server-resolved organization), never ambient caller context. The exemption
+/// is limited to the three app-api seat commands whose contract declares this
+/// target field; every other selector and every other path keeps the guard.
+fn allows_team_seat_target_user_selector(path: &str, key: &str) -> bool {
+    if normalize_selector_key(key) != "userid" {
+        return false;
+    }
+    let normalized_path = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    matches!(
+        normalized_path.as_str(),
+        "/app/v3/api/memberships/team/seats"
+            | "/app/v3/api/memberships/team/seats/login"
+            | "/app/v3/api/memberships/team/seat_blacklist"
+    )
+}
+
+/// Whether the team-subscription bind command may carry its target
+/// organization id as `organizationId`.
+///
+/// Binding chooses the organization that will own an unbound team subscription.
+/// It is an explicit target resource identifier, not the caller's ambient
+/// organization scope: the membership store requires full-organization team
+/// seat management in that target organization before binding.
+fn allows_team_seat_target_organization_selector(path: &str, key: &str) -> bool {
+    if normalize_selector_key(key) != "organizationid" {
+        return false;
+    }
+    let normalized_path = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    normalized_path == "/app/v3/api/memberships/team/subscription/bind"
+}
+
+fn allows_context_selector_target(path: &str, key: &str) -> bool {
+    allows_login_context_organization_selector(path, key)
+        || allows_team_seat_target_user_selector(path, key)
+        || allows_team_seat_target_organization_selector(path, key)
+}
+
 fn forbidden_query_keys() -> &'static [String] {
     use std::sync::OnceLock;
     static KEYS: OnceLock<Vec<String>> = OnceLock::new();
@@ -74,6 +126,13 @@ pub fn reject_forbidden_context_query(query: Option<&str>) -> Result<(), WebFram
 
 /// Rejects top-level JSON object keys that select ambient tenant/app/subject context (API_SPEC §14).
 pub fn reject_forbidden_context_body_json(body: &[u8]) -> Result<(), WebFrameworkError> {
+    reject_forbidden_context_body_json_for_path(body, "")
+}
+
+fn reject_forbidden_context_body_json_for_path(
+    body: &[u8],
+    path: &str,
+) -> Result<(), WebFrameworkError> {
     if body.is_empty() || body.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
     }
@@ -84,7 +143,7 @@ pub fn reject_forbidden_context_body_json(body: &[u8]) -> Result<(), WebFramewor
         return Ok(());
     };
     for key in object.keys() {
-        if is_forbidden_context_selector_key(key) {
+        if is_forbidden_context_selector_key(key) && !allows_context_selector_target(path, key) {
             return Err(WebFrameworkError::bad_request(format!(
                 "client must not supply context selector body field `{key}`"
             )));
@@ -162,25 +221,8 @@ pub async fn inspect_json_body_context_selectors(
         Err(WebFrameworkError::payload_too_large(format!(
             "request body exceeds {limit} byte limit"
         )))
-    } else if allows_login_context_organization_selector(path, "organizationId") {
-        let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-        let forbidden = value
-            .as_ref()
-            .and_then(serde_json::Value::as_object)
-            .and_then(|object| {
-                object.keys().find(|key| {
-                    is_forbidden_context_selector_key(key)
-                        && !allows_login_context_organization_selector(path, key)
-                })
-            })
-            .map(|key| {
-                WebFrameworkError::bad_request(format!(
-                    "client must not supply context selector body field `{key}`"
-                ))
-            });
-        forbidden.map_or(Ok(()), Err)
     } else {
-        reject_forbidden_context_body_json(&bytes)
+        reject_forbidden_context_body_json_for_path(&bytes, path)
     };
     // Restore the body *before* reporting the verdict: whether this request is
     // accepted or rejected, it leaves the guard with the payload it arrived with.
@@ -316,6 +358,117 @@ mod tests {
             .await
             .expect_err("tenant selector");
         assert!(error.message.contains("tenantId"));
+    }
+
+    fn seat_command_request(path: &str, body: &'static str) -> axum::extract::Request {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("content-length", body.len().to_string())
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn allows_the_declared_team_seat_target_user_id_on_its_three_app_commands() {
+        for (path, body) in [
+            (
+                "/app/v3/api/memberships/team/seats",
+                r#"{"userId":"100001"}"#,
+            ),
+            (
+                "/app/v3/api/memberships/team/seats/login",
+                r#"{"userId":"100001"}"#,
+            ),
+            (
+                "/app/v3/api/memberships/team/seat_blacklist",
+                r#"{"userId":"100001","reason":"policy violation"}"#,
+            ),
+        ] {
+            inspect_json_body_context_selectors(
+                &mut seat_command_request(path, body),
+                1024,
+                WebApiSurface::AppApi,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{path} must accept its target userId field: {error}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn team_seat_target_exemption_never_allows_tenant_or_organization_selectors() {
+        for body in [
+            r#"{"userId":"100001","tenantId":"t-1"}"#,
+            r#"{"userId":"100001","organizationId":"org-1"}"#,
+            r#"{"tenant_id":"t-1"}"#,
+            r#"{"sessionId":"s-1"}"#,
+        ] {
+            let error = inspect_json_body_context_selectors(
+                &mut seat_command_request("/app/v3/api/memberships/team/seats", body),
+                1024,
+                WebApiSurface::AppApi,
+            )
+            .await
+            .expect_err("ambient context selectors stay rejected on team seat commands");
+            assert!(error.message.contains("context selector body field"));
+        }
+    }
+
+    #[tokio::test]
+    async fn allows_only_the_declared_organization_id_target_on_the_team_bind_command() {
+        let mut bind = seat_command_request(
+            "/app/v3/api/memberships/team/subscription/bind",
+            r#"{"organizationId":"999999901"}"#,
+        );
+        inspect_json_body_context_selectors(&mut bind, 1024, WebApiSurface::AppApi)
+            .await
+            .expect("the bind command targets one organization");
+
+        for body in [
+            r#"{"organizationId":"999999901","tenantId":"t-1"}"#,
+            r#"{"organizationId":"999999901","userId":"7"}"#,
+            r#"{"organizationId":"999999901","sessionId":"s-1"}"#,
+        ] {
+            let error = inspect_json_body_context_selectors(
+                &mut seat_command_request("/app/v3/api/memberships/team/subscription/bind", body),
+                1024,
+                WebApiSurface::AppApi,
+            )
+            .await
+            .expect_err("every other selector stays rejected on the bind command");
+            assert!(error.message.contains("context selector body field"));
+        }
+
+        let error = inspect_json_body_context_selectors(
+            &mut seat_command_request(
+                "/app/v3/api/memberships/team/seats",
+                r#"{"organizationId":"999999901"}"#,
+            ),
+            1024,
+            WebApiSurface::AppApi,
+        )
+        .await
+        .expect_err("organizationId is not a target field on other team seat commands");
+        assert!(error.message.contains("organizationId"));
+    }
+
+    #[tokio::test]
+    async fn team_seat_target_exemption_is_limited_to_the_three_commands() {
+        for path in [
+            "/app/v3/api/memberships/team/seats/search",
+            "/app/v3/api/memberships/team/subscription",
+            "/app/v3/api/other",
+        ] {
+            let error = inspect_json_body_context_selectors(
+                &mut seat_command_request(path, r#"{"userId":"100001"}"#),
+                1024,
+                WebApiSurface::AppApi,
+            )
+            .await
+            .expect_err("userId stays a forbidden selector outside the declared commands");
+            assert!(error.message.contains("userId"));
+        }
     }
 
     /// A prompt-sized payload must come out of the guard byte for byte.

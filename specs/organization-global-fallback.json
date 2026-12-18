@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "kind": "sdkwork.organization-global-fallback",
+  "authority": {
+    "spec": "../../sdkwork-specs/API_SPEC.md",
+    "section": "10.4.2"
+  },
+  "declarations": [
+    {
+      "domain": "base-data",
+      "readOnly": true,
+      "operations": [
+        "infrastructure.sql.web_store.cors_policy.resolve_sqlite",
+        "infrastructure.sql.web_store.cors_policy.resolve_postgres"
+      ],
+      "resources": [
+        "stg_cors_policy"
+      ],
+      "sources": [
+        "crates/sdkwork-web-store-sqlx/src/cors_policy.rs"
+      ],
+      "fallbackRule": "For the deployment-wide layer-3 browser CORS policy configuration only: select the configured deployment tenant scope row first, then the platform-scope tenant_id = 0 row when the configured scope has no applicable row for the requested environment. Environment candidate order (canonical lifecycle label before aliases) and then version DESC select a single highest-precedence row. This is a read-only platform reference/configuration overlay for the CORS boundary; it never widens tenant-owned business data, membership, permissions, quotas, API keys, or audit."
+    }
+  ]
+}
