@@ -76,6 +76,29 @@ fn allows_context_selector_target(path: &str, key: &str) -> bool {
         || allows_team_seat_target_organization_selector(path, key)
 }
 
+/// Whether the anonymous public application-runtime document may name the
+/// application whose published runtime configuration it reads.
+///
+/// `GET /app/v3/api/system/app/runtime` is an explicitly anonymous route whose
+/// OpenAPI contract declares `app_id` as a public resource selector (the same
+/// selector an operator edits under the Application Center). No authenticated
+/// token context exists for a signed-out visitor, so this query key cannot
+/// select or widen the caller's ambient scope. Every other app-api/backend-api
+/// path, and every other context selector (including a tenant id on this
+/// route), stays rejected.
+fn allows_public_app_runtime_app_selector(path: &str, key: &str) -> bool {
+    if normalize_selector_key(key) != "appid" {
+        return false;
+    }
+    let normalized_path = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    normalized_path == "/app/v3/api/system/app/runtime"
+}
+
 fn forbidden_query_keys() -> &'static [String] {
     use std::sync::OnceLock;
     static KEYS: OnceLock<Vec<String>> = OnceLock::new();
@@ -107,6 +130,13 @@ pub fn requires_client_context_selector_guard(api_surface: WebApiSurface) -> boo
 }
 
 pub fn reject_forbidden_context_query(query: Option<&str>) -> Result<(), WebFrameworkError> {
+    reject_forbidden_context_query_for_path("", query)
+}
+
+fn reject_forbidden_context_query_for_path(
+    path: &str,
+    query: Option<&str>,
+) -> Result<(), WebFrameworkError> {
     let Some(query) = query else {
         return Ok(());
     };
@@ -115,7 +145,9 @@ pub fn reject_forbidden_context_query(query: Option<&str>) -> Result<(), WebFram
             continue;
         }
         let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
-        if is_forbidden_context_selector_key(key.trim()) {
+        if is_forbidden_context_selector_key(key.trim())
+            && !allows_public_app_runtime_app_selector(path, key.trim())
+        {
             return Err(WebFrameworkError::bad_request(format!(
                 "client must not supply context selector query parameter `{key}`"
             )));
@@ -257,12 +289,51 @@ pub fn reject_client_context_selectors(
         return Ok(());
     }
     reject_forbidden_ambient_context_path(path)?;
-    reject_forbidden_context_query(query)
+    reject_forbidden_context_query_for_path(path, query)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_declared_public_runtime_app_selector_without_widening_scope() {
+        reject_client_context_selectors(
+            "/app/v3/api/system/app/runtime",
+            Some("app_id=sdkwork-cloudrouter"),
+            WebApiSurface::AppApi,
+        )
+        .expect("the public runtime document declares app_id as its resource selector");
+        reject_client_context_selectors(
+            "/app/v3/api/system/app/runtime",
+            Some("appId=sdkwork-cloudrouter&tenant_code=birdcoder"),
+            WebApiSurface::AppApi,
+        )
+        .expect("anonymous public runtime selector");
+
+        let tenant_selector = reject_client_context_selectors(
+            "/app/v3/api/system/app/runtime",
+            Some("app_id=sdkwork-cloudrouter&tenant_id=100001"),
+            WebApiSurface::AppApi,
+        )
+        .expect_err("the public runtime exemption must not allow a tenant selector");
+        assert!(tenant_selector.message.contains("tenant_id"));
+
+        let other_app_route = reject_client_context_selectors(
+            "/app/v3/api/assets/asset-1",
+            Some("app_id=sdkwork-cloudrouter"),
+            WebApiSurface::AppApi,
+        )
+        .expect_err("app_id remains forbidden on every other app-api route");
+        assert!(other_app_route.message.contains("app_id"));
+
+        reject_client_context_selectors(
+            "/backend/v3/api/system/app/settings",
+            Some("app_id=sdkwork-cloudrouter"),
+            WebApiSurface::BackendApi,
+        )
+        .expect("backend admin query selectors are outside the app-api guard");
+    }
 
     #[test]
     fn rejects_tenant_id_query_on_app_api_surface() {
