@@ -5,6 +5,8 @@ use crate::{ApiSurface, HttpMethod, HttpRoute};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+const OPENAPI_LEGACY_CONTRACT_PATH_EXTENSION: &str = "x-sdkwork-legacy-contract-path";
+
 /// Canonical comparison row shared by executable routers, manifests, served OpenAPI, and SDK
 /// authorities.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -79,13 +81,28 @@ pub fn route_inventory_from_openapi(
                 .ok_or_else(|| {
                     format!("OpenAPI operation {method} {path} lacks {OPENAPI_AUTH_MODE_EXTENSION}")
                 })?;
-            inventory.push(ApiRouteInventoryEntry {
+            let entry = ApiRouteInventoryEntry {
                 surface: surface.to_owned(),
-                method,
+                method: method.clone(),
                 normalized_path: normalize_route_path(path),
                 operation_id: operation_id.to_owned(),
                 auth_profile: auth_profile.to_owned(),
-            });
+            };
+            if let Some(legacy_path) = operation
+                .get(OPENAPI_LEGACY_CONTRACT_PATH_EXTENSION)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|legacy| !legacy.is_empty())
+            {
+                let normalized_legacy_path = normalize_route_path(legacy_path);
+                if normalized_legacy_path != entry.normalized_path {
+                    inventory.push(ApiRouteInventoryEntry {
+                        normalized_path: normalized_legacy_path,
+                        ..entry.clone()
+                    });
+                }
+            }
+            inventory.push(entry);
         }
     }
     inventory.sort();
@@ -168,6 +185,44 @@ mod tests {
         assert_eq!(
             "/app/v3/api/users/{userId}",
             normalize_route_path("app/v3/api/users/:userId/")
+        );
+    }
+
+    #[test]
+    fn legacy_contract_paths_are_included_in_openapi_inventory() {
+        let document = serde_json::json!({
+            "openapi": "3.1.0",
+            "info": { "title": "legacy aliases", "version": "1" },
+            "paths": {
+                "/v1/messages": {
+                    "post": {
+                        "operationId": "messages.create",
+                        OPENAPI_API_SURFACE_EXTENSION: "open-api",
+                        OPENAPI_AUTH_MODE_EXTENSION: "api-key-or-dual-token",
+                        OPENAPI_LEGACY_CONTRACT_PATH_EXTENSION: "/anthropic/v1/messages"
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            route_inventory_from_openapi(&document).expect("OpenAPI inventory"),
+            vec![
+                ApiRouteInventoryEntry {
+                    surface: "open-api".to_owned(),
+                    method: "POST".to_owned(),
+                    normalized_path: "/anthropic/v1/messages".to_owned(),
+                    operation_id: "messages.create".to_owned(),
+                    auth_profile: "api-key-or-dual-token".to_owned(),
+                },
+                ApiRouteInventoryEntry {
+                    surface: "open-api".to_owned(),
+                    method: "POST".to_owned(),
+                    normalized_path: "/v1/messages".to_owned(),
+                    operation_id: "messages.create".to_owned(),
+                    auth_profile: "api-key-or-dual-token".to_owned(),
+                },
+            ],
         );
     }
 }
