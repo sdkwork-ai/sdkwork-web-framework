@@ -97,6 +97,8 @@ pub fn route_inventory_from_openapi(
                 let normalized_legacy_path = normalize_route_path(legacy_path);
                 if normalized_legacy_path != entry.normalized_path {
                     inventory.push(ApiRouteInventoryEntry {
+                        surface: api_surface_label(infer_api_surface_from_path(legacy_path))
+                            .to_owned(),
                         normalized_path: normalized_legacy_path,
                         ..entry.clone()
                     });
@@ -197,7 +199,7 @@ mod tests {
                 "/v1/messages": {
                     "post": {
                         "operationId": "messages.create",
-                        OPENAPI_API_SURFACE_EXTENSION: "open-api",
+                        OPENAPI_API_SURFACE_EXTENSION: "gateway-api",
                         OPENAPI_AUTH_MODE_EXTENSION: "api-key-or-dual-token",
                         OPENAPI_LEGACY_CONTRACT_PATH_EXTENSION: "/anthropic/v1/messages"
                     }
@@ -205,24 +207,26 @@ mod tests {
             }
         });
 
+        let mut expected = vec![
+            ApiRouteInventoryEntry {
+                surface: "open-api".to_owned(),
+                method: "POST".to_owned(),
+                normalized_path: "/anthropic/v1/messages".to_owned(),
+                operation_id: "messages.create".to_owned(),
+                auth_profile: "api-key-or-dual-token".to_owned(),
+            },
+            ApiRouteInventoryEntry {
+                surface: "gateway-api".to_owned(),
+                method: "POST".to_owned(),
+                normalized_path: "/v1/messages".to_owned(),
+                operation_id: "messages.create".to_owned(),
+                auth_profile: "api-key-or-dual-token".to_owned(),
+            },
+        ];
+        expected.sort();
         assert_eq!(
             route_inventory_from_openapi(&document).expect("OpenAPI inventory"),
-            vec![
-                ApiRouteInventoryEntry {
-                    surface: "open-api".to_owned(),
-                    method: "POST".to_owned(),
-                    normalized_path: "/anthropic/v1/messages".to_owned(),
-                    operation_id: "messages.create".to_owned(),
-                    auth_profile: "api-key-or-dual-token".to_owned(),
-                },
-                ApiRouteInventoryEntry {
-                    surface: "open-api".to_owned(),
-                    method: "POST".to_owned(),
-                    normalized_path: "/v1/messages".to_owned(),
-                    operation_id: "messages.create".to_owned(),
-                    auth_profile: "api-key-or-dual-token".to_owned(),
-                },
-            ],
+            expected,
         );
     }
 }
