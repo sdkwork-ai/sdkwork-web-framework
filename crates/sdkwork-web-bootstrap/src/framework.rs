@@ -35,6 +35,7 @@ where
     call_chain: Option<WebCallInterceptorChain<R>>,
     credential_validator: Option<Arc<dyn sdkwork_web_core::DeployAppCredentialValidator>>,
     operation_admission: Option<Arc<dyn sdkwork_web_core::DeployAppPolicy>>,
+    deploy_verifier: Option<Arc<dyn sdkwork_web_core::DeployCredentialVerifier>>,
     trusted_issuers: Vec<String>,
     domain_injectors: Vec<Arc<dyn DomainContextInjector>>,
     authorization: Option<Arc<dyn AuthorizationPolicy>>,
@@ -193,6 +194,7 @@ where
             call_chain: None,
             credential_validator: None,
             operation_admission: None,
+            deploy_verifier: None,
             trusted_issuers: Vec::new(),
             domain_injectors: Vec::new(),
             authorization: None,
@@ -302,9 +304,9 @@ where
         self
     }
 
-    /// The resolver wrapper proves a signed pair before policy authorization.
-    /// This adapter implements the optional credential SPI when a host provides
-    /// it, while a no-op validator keeps legacy deployments component-compatible.
+    /// Installs lifecycle admission without replacing resolver, authorization,
+    /// tenant isolation, or credential verification. A cryptographically
+    /// verifying resolver proves the signed pair before policy authorization.
     pub fn operation_validator(
         mut self,
         admission: Arc<dyn sdkwork_web_core::DeployAppPolicy>,
@@ -318,11 +320,21 @@ where
     /// The credential validator runs before the independent lifecycle policy;
     /// the host's chosen authenticated resolver is preserved.
     pub fn deploy_credential_validator<V>(mut self, validator: V) -> Self
-    where V: sdkwork_web_core::DeployAppCredentialValidator + 'static,
+    where
+        V: sdkwork_web_core::DeployAppCredentialValidator + 'static,
     {
         self.credential_validator = Some(Arc::new(validator));
         self
     }
+
+    pub fn credential_verifier<V>(mut self, verifier: V) -> Self
+    where
+        V: sdkwork_web_core::DeployCredentialVerifier + 'static,
+    {
+        self.deploy_verifier = Some(Arc::new(verifier));
+        self
+    }
+
 
     pub fn domain_injector(mut self, injector: Arc<dyn DomainContextInjector>) -> Self {
         self.domain_injectors.push(injector);
@@ -453,6 +465,7 @@ where
     }
 
     pub fn build(self) -> WebFramework<R> {
+        let require_verified_pair = self.operation_admission.is_some();
         // Applications that assemble the layer through the fluent builder
         // instead of `service_router` still get the deployment's stored CORS
         // policy when the process has a database; a host-provided source wins.
@@ -462,9 +475,7 @@ where
         }
         #[cfg(feature = "admin-api")]
         let route_manifest = if self.route_manifest.is_none() && self.admin_api_pool.is_some() {
-            Some(HttpRouteManifest::new(
-                sdkwork_routes_web_framework_backend_api::ROUTES,
-            ))
+            Some(HttpRouteManifest::new(sdkwork_routes_web_framework_backend_api::ROUTES))
         } else {
             self.route_manifest
         };
@@ -531,6 +542,7 @@ where
         }
         if let Some(admission) = self.operation_admission {
             layer = layer.with_operation_admission(admission, self.trusted_issuers);
+            layer = layer.with_require_verified_dual_token_pair();
         }
         for injector in self.domain_injectors {
             layer = layer.with_domain_injector(injector);
@@ -572,9 +584,7 @@ where
             layer = layer.with_open_api_scheme_detector(detector);
         }
         layer = layer.with_optional_features(self.optional_features);
-        let contract_fallback = route_manifest
-            .as_ref()
-            .map(ContractFallbackConfig::from_manifest);
+        let contract_fallback = route_manifest.as_ref().map(ContractFallbackConfig::from_manifest);
         if let Some(manifest) = route_manifest {
             layer = layer.with_route_manifest(manifest);
         }
@@ -588,11 +598,8 @@ where
         // A set-but-invalid value fails the build loudly, like the other
         // startup validations above.
         let validator = self.credential_validator;
-        let region_keys: Vec<&str> = self
-            .region_code_env_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let deploy_verifier = self.deploy_verifier;
+        let region_keys: Vec<&str> = self.region_code_env_keys.iter().map(String::as_str).collect();
         let region_code =
             crate::env_config::region_code_from_env(&region_keys).unwrap_or_else(|message| {
                 panic!("WebFrameworkBuilder default region is invalid: {message}")
@@ -603,9 +610,27 @@ where
         tracing::info!(region_code = %region_code, "startup default region registered");
 
         if let Some(validator) = validator {
-            layer = layer.with_deploy_credential_validator_proof(validator);
+            layer = layer.with_deploy_credential_validator(validator);
         }
-        WebFramework { layer: WebFrameworkLayer::new(layer.into_resolver()), metrics, readiness_check: self.readiness_check, contract_fallback, skip_infra_metrics: self.skip_infra_metrics, request_timeout: self.request_timeout, shutdown_grace_period: self.shutdown_grace_period, lifecycle: self.lifecycle.unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)), #[cfg(feature = "admin-api")] admin_api_pool: self.admin_api_pool, #[cfg(feature = "admin-api")] admin_policy_caches: self.admin_policy_caches }
+        if require_verified_pair {
+            layer = layer.with_require_verified_dual_token_pair();
+        }
+        if let Some(verifier) = deploy_verifier {
+            layer = layer.with_credential_verifier(verifier);
+        }
+        WebFramework {
+            layer,
+            metrics,
+            readiness_check: self.readiness_check,
+            contract_fallback,
+            skip_infra_metrics: self.skip_infra_metrics,
+            request_timeout: self.request_timeout,
+            shutdown_grace_period: self.shutdown_grace_period,
+            lifecycle: self.lifecycle.unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)),
+            #[cfg(feature = "admin-api")]
+            admin_api_pool: self.admin_api_pool,
+            #[cfg(feature = "admin-api")]
+            admin_policy_caches: self.admin_policy_caches,
+        }
     }
-
 }

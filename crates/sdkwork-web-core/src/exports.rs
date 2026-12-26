@@ -42,16 +42,16 @@ pub use crate::constants::{
 pub use crate::context_injection::{
     inject_web_request_context, inject_web_request_context_with_credentials, DomainContextInjector,
 };
-pub use crate::deploy_app::{
-    DeployAppCredentialValidator, ValidatingDeployResolver,
-    with_deploy_app_admission, with_deploy_app_admission_for, DeployAppError, DeployAppPolicy, WebDeployAppPolicy, DeployApplication,
-    LayeredDeployResolver,
-};
-pub use crate::request_context::WebCredentialVerification;
 pub use crate::cors_policy::{
     ensure_process_cors_policy_source, invalidate_process_cors_policy_cache, merge_cors_policies,
     process_cors_policy_epoch, process_cors_policy_source, set_process_cors_policy_source,
     CorsPolicyContext, DynamicCorsPolicySource, NoOpDynamicCorsPolicySource,
+};
+pub use crate::deploy_app::{
+    with_deploy_app_admission, with_deploy_app_admission_for, DeployAppCredentialValidator,
+    DeployAppError, DeployAppPolicy, DeployApplication, DeployCredentialVerifier, PayloadOnlyProofUnavailable,
+    DeployVerificationCapability, DeployVerifier, ResolverVerificationCapability,
+    LayeredDeployResolver, ValidatingDeployResolver, WebDeployAppPolicy,
 };
 pub use crate::error::{
     AppRequestContextError, AppRequestContextErrorKind, WebFrameworkError, WebFrameworkErrorKind,
@@ -67,10 +67,10 @@ pub use crate::interceptors::{
     StandardWebCallInterceptorKind as StandardApiCallInterceptorKind,
 };
 pub use crate::jwt::{
-    decode_jwt_observations,
-    is_hmac_sha256_jwt_verifier, is_payload_only_jwt_verifier, uses_global_shared_jwt_verifier,
-    validate_production_jwt_verifier, HmacSha256JwtVerifier, JwtVerifier, PayloadOnlyJwtVerifier,
-    StrictJwtVerifier, VerifyingAccessTokenParser, VerifyingAuthTokenParser,
+    decode_jwt_observations, is_hmac_sha256_jwt_verifier, is_payload_only_jwt_verifier,
+    uses_global_shared_jwt_verifier, validate_production_jwt_verifier, HmacSha256JwtVerifier,
+    JwtVerifier, PayloadOnlyJwtVerifier, StrictJwtVerifier, VerifyingAccessTokenParser,
+    VerifyingAuthTokenParser,
 };
 pub use crate::jwt_claims::{validate_jwt_token_type_claim, JwtProductionClaimPolicy};
 pub use crate::jwt_fixtures::{
@@ -150,6 +150,7 @@ pub use crate::registered_subdomain_hosts::{
     RegisteredSubdomainHosts, SHARED_CORS_SUBDOMAIN_BASE_DOMAINS_ENV_KEY,
     SHARED_CORS_SUBDOMAIN_SCHEMES_ENV_KEY,
 };
+pub use crate::request_context::WebCredentialVerification;
 pub use crate::request_context::{
     AppRequestApiSurface, AppRequestAuthLevel, AppRequestAuthMode, AppRequestContext,
     AppRequestContextProfile, AppRequestDeploymentMode, AppRequestEnvironment,
@@ -177,7 +178,7 @@ pub use crate::resolvers::{
     OpenApiWebRequestParserResolver, ResolverProductionProfile,
     TenantBoundProductionWebRequestResolver, VerifyingOAuthBearerParser, WebRequestContextResolver,
     WebRequestContextResolver as AppRequestContextResolver, WebRequestParserResolver,
-    WebRequestParserResolver as AppRequestParserResolver,
+    WebRequestParserResolver as AppRequestParserResolver, WebRequestDeployVerifier,
 };
 pub use crate::route_manifest::{route_path_matches, HttpRouteManifest, RouteManifestMount};
 pub use crate::runtime_options::WebFrameworkOptionalFeatures;

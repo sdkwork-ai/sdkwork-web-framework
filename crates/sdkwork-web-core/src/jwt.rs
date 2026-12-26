@@ -194,12 +194,20 @@ pub trait JwtVerifier: Send + Sync + Clone {
     ) -> Result<BTreeMap<String, String>, WebFrameworkError>;
 }
 
+pub(crate) fn is_compact_jwt(value: &str) -> bool {
+    let mut segments = value.split('.');
+    let three = (segments.next(), segments.next(), segments.next());
+    matches!(three, (Some(h), Some(p), Some(s)) if !h.is_empty() && !p.is_empty() && !s.is_empty())
+        && segments.next().is_none()
+        && !value.chars().any(char::is_whitespace)
+}
+
 /// Reads the canonical payload as unverified observations, never as an authentication proof.
 pub fn decode_jwt_observations(jwt: &str) -> Result<BTreeMap<String, Value>, WebFrameworkError> {
-    let (header, payload, signature) = codec::split_jwt_compact(jwt)?;
-    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+    if !is_compact_jwt(jwt) {
         return Err(WebFrameworkError::invalid_credentials("JWT compact serialization is incomplete"));
     }
+    let (header, payload, _signature) = codec::split_jwt_compact(jwt)?;
     let _ = codec::decode_base64url_json(&header)
         .map_err(|_| WebFrameworkError::invalid_credentials("malformed JWT header"))?;
     let payload_bytes = codec::decode_base64url(&payload)
