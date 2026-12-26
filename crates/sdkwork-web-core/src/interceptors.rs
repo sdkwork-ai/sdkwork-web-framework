@@ -41,6 +41,7 @@ pub enum StandardWebCallInterceptorKind {
     Idempotency,
     RequestContextResolution,
     Authentication,
+    CredentialBinding,
     Authorization,
     TenantIsolation,
     ContextInjection,
@@ -77,6 +78,7 @@ impl StandardWebCallInterceptor {
                 WebCallStage::RequestContextResolution
             }
             StandardWebCallInterceptorKind::Authentication => WebCallStage::Authentication,
+            StandardWebCallInterceptorKind::CredentialBinding => WebCallStage::CredentialBinding,
             StandardWebCallInterceptorKind::Authorization => WebCallStage::Authorization,
             StandardWebCallInterceptorKind::TenantIsolation => WebCallStage::TenantIsolation,
             StandardWebCallInterceptorKind::ContextInjection => WebCallStage::ContextInjection,
@@ -102,6 +104,7 @@ impl StandardWebCallInterceptor {
                 "request_context_resolution"
             }
             StandardWebCallInterceptorKind::Authentication => "authentication",
+            StandardWebCallInterceptorKind::CredentialBinding => "credential_binding",
             StandardWebCallInterceptorKind::Authorization => "authorization",
             StandardWebCallInterceptorKind::TenantIsolation => "tenant_isolation",
             StandardWebCallInterceptorKind::ContextInjection => "context_injection",
@@ -436,6 +439,20 @@ where
                 if runtime.optional_features.dynamic_tenant_runtime_profile {
                     refresh_tenant_runtime_profile(state, runtime).await?;
                     try_acquire_tenant_concurrency(state, runtime).await?;
+                }
+            }
+            StandardWebCallInterceptorKind::CredentialBinding => {
+                if !state.cors_preflight && state.auth_mode == WebAuthMode::DualToken {
+                    let validator = runtime.credential_validator.as_deref().ok_or_else(|| {
+                        WebFrameworkError::dependency_unavailable("Verified application credential binding is not configured")
+                    })?;
+                    let principal = state.principal.as_ref().ok_or_else(|| WebFrameworkError::missing_credentials("Authenticated principal is required"))?;
+                    let raw_auth = state.credentials.auth_token.as_deref().ok_or_else(|| WebFrameworkError::missing_credentials("auth_token is required"))?;
+                    let raw_access = state.credentials.access_token.as_deref().ok_or_else(|| WebFrameworkError::missing_credentials("access_token is required"))?;
+                    if state.credentials.api_key.is_some() || state.credentials.oauth_bearer.is_some() || state.credentials.ingress_token.is_some() || state.credentials.agent_token.is_some() {
+                        return Err(WebFrameworkError::invalid_credentials("Mixed credential channels are not allowed"));
+                    }
+                    validator.validate_verified(principal, raw_auth, raw_access).await?;
                 }
             }
             StandardWebCallInterceptorKind::Authorization => {
@@ -870,7 +887,7 @@ where
                     )
                     .await?;
                     state.principal = Some(match auth_mode {
-                        WebAuthMode::DualToken => crate::deploy_app::check_dual_pair(&runtime.resolver, &state.credentials, principal).await?,
+                        WebAuthMode::DualToken => crate::deploy_app::check_dual_pair(&runtime.resolver, &state.credentials, principal, runtime.credential_validator.as_deref()).await?,
                         WebAuthMode::Compatibility => crate::deploy_app::mark_verified(principal, crate::request_context::WebCredentialVerification::Compatibility),
                         WebAuthMode::OAuth | WebAuthMode::ApiKey => crate::deploy_app::mark_verified(principal, crate::request_context::WebCredentialVerification::Machine),
                         _ => principal,
@@ -937,12 +954,9 @@ where
                                 "dual-token-or-anonymous requests require both tokens",
                             )
                         })?;
-                        state.principal = Some(
-                            runtime
-                                .resolver
-                                .resolve_dual_token(&auth_token, &access_token)
-                                .await?,
-                        );
+                        state.principal = Some(crate::deploy_app::resolve_verified_pair(
+                            &runtime.resolver, runtime.credential_validator.as_deref(), &auth_token, &access_token,
+                        ).await?);
                         state.auth_mode = WebAuthMode::DualToken;
                     } else {
                         state.auth_mode = WebAuthMode::Public;
@@ -1011,12 +1025,10 @@ where
                 )
                 .with_reason("missing-auth-token")
             })?;
-            let principal =
-                runtime
-                    .resolver
-                    .resolve_dual_token(auth_token, access_token)
-                    .await?;
-            state.principal = Some(crate::deploy_app::check_dual_pair(&runtime.resolver, &state.credentials, principal).await?);
+            let principal = crate::deploy_app::resolve_verified_pair(
+                &runtime.resolver, runtime.credential_validator.as_deref(), auth_token, access_token,
+            ).await?;
+            state.principal = Some(principal);
             state.auth_mode = WebAuthMode::DualToken;
         }
         WebApiSurface::Unknown => {

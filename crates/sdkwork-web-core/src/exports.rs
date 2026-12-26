@@ -44,7 +44,8 @@ pub use crate::context_injection::{
 };
 pub use crate::deploy_app::{
     DeployAppCredentialValidator, ValidatingDeployResolver,
-    with_deploy_app_admission, DeployAppError, DeployAppPolicy, WebDeployAppPolicy, DeployApplication,
+    with_deploy_app_admission, with_deploy_app_admission_for, DeployAppError, DeployAppPolicy, WebDeployAppPolicy, DeployApplication,
+    LayeredDeployResolver,
 };
 pub use crate::request_context::WebCredentialVerification;
 pub use crate::cors_policy::{

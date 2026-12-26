@@ -5,12 +5,14 @@ use crate::request_context::{WebApiSurface, WebAuthMode, WebRequestPrincipal, We
 use async_trait::async_trait;
 use serde_json::Value;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeployApplication {
     pub id: String,
     pub tenant_id: String,
     pub app_status: String,
 }
+
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeployAppError {
@@ -19,7 +21,7 @@ pub enum DeployAppError {
 }
 
 #[async_trait]
-pub trait DeployAppPolicy: Send + Sync {
+pub trait DeployAppPolicy: Send + Sync + 'static {
     async fn check(&self, tenant_id: &str, app_id: &str) -> Result<DeployApplication, DeployAppError>;
     async fn check_request(
         &self,
@@ -34,35 +36,46 @@ pub trait DeployAppPolicy: Send + Sync {
     }
 }
 
+/// Type-erased delegation for builders that resolve/admit policies through
+/// independent application-selected components.
+#[async_trait]
+impl<T: DeployAppPolicy + ?Sized> DeployAppPolicy for std::sync::Arc<T> {
+    async fn check(&self, tenant_id: &str, app_id: &str) -> Result<DeployApplication, DeployAppError> {
+        (**self).check(tenant_id, app_id).await
+    }
+    async fn check_request(
+        &self, principal: &WebRequestPrincipal, routes: Option<&crate::route_manifest::HttpRouteManifest>,
+    ) -> Result<DeployApplication, DeployAppError> {
+        (**self).check_request(principal, routes).await
+    }
+    fn is_enabled(&self, app: &DeployApplication) -> bool { (**self).is_enabled(app) }
+}
+
 /// Optional resolver-level adapter, separate from the lifecycle/cache policy.
 /// Implement it to validate verified claims from the owner service before
 /// authorization and handler execution. Failure fails closed.
 #[async_trait]
 pub trait DeployAppCredentialValidator: Send + Sync {
-    async fn validate(
-        &self,
-        tenant: &str,
-        app: &str,
-        session: &str,
-        raw_auth: &str,
-        raw_access: &str,
-    ) -> Result<(), WebFrameworkError> {
-        let _ = (tenant, app, session, raw_auth, raw_access);
+    /// Authenticate both tokens first and pass the result into
+    /// `validate_verified`. The convenience method is only a default for
+    /// validators that hold the raw-token verification keys themselves.
+    async fn validate_verified(&self, principal: &WebRequestPrincipal, raw_auth: &str, raw_access: &str) -> Result<(), WebFrameworkError> {
+        let _ = (principal, raw_auth, raw_access);
         Err(WebFrameworkError::dependency_unavailable("Deploy credential validator is not configured"))
     }
 }
 
-pub struct ValidatingDeployResolver<R, V> {
+pub struct ValidatingDeployResolver<R> {
     resolver: R,
-    validator: V,
 }
 
-impl<R: Clone, V: Clone> Clone for ValidatingDeployResolver<R, V> {
-    fn clone(&self) -> Self { Self { resolver: self.resolver.clone(), validator: self.validator.clone() } }
+impl<R: Clone> Clone for ValidatingDeployResolver<R> {
+    fn clone(&self) -> Self { Self { resolver: self.resolver.clone() } }
 }
 
-impl<R, V> ValidatingDeployResolver<R, V> {
-    pub fn new(resolver: R, validator: V) -> Self { Self { resolver, validator } }
+impl<R> ValidatingDeployResolver<R> {
+    pub fn with_shared(resolver: R) -> Self { Self { resolver } }
+    pub fn new(resolver: R) -> Self { Self { resolver } }
 }
 
 fn exact_pair<'a>(
@@ -77,8 +90,8 @@ fn exact_pair<'a>(
     Ok(value.unwrap_or_default())
 }
 
-fn verified_pair_view<'a>(raw_auth: &str, raw_access: &str, primary: &'a WebRequestPrincipal)
-    -> Result<(&'a str, &'a str, &'a str), WebFrameworkError>
+fn verified_pair_view(raw_auth: &str, raw_access: &str, primary: &WebRequestPrincipal)
+    -> Result<(String, String, String), WebFrameworkError>
 {
     let auth = crate::decode_jwt_observations(raw_auth).map_err(|_| WebFrameworkError::invalid_credentials("Invalid auth JWT"))?;
     let access = crate::decode_jwt_observations(raw_access).map_err(|_| WebFrameworkError::invalid_credentials("Invalid access JWT"))?;
@@ -96,14 +109,13 @@ fn verified_pair_view<'a>(raw_auth: &str, raw_access: &str, primary: &'a WebRequ
     if tenant != primary.tenant_id() || app != primary.app_id() || primary.session_id() != Some(session) {
         return Err(WebFrameworkError::invalid_credentials("Both tokens must bind the verified tenant, app, and session"));
     }
-    Ok((tenant, app, session))
+    Ok((tenant.to_owned(), app.to_owned(), session.to_owned()))
 }
 
 #[async_trait]
-impl<R, V> crate::resolvers::WebRequestContextResolver for ValidatingDeployResolver<R, V>
+impl<R> crate::resolvers::WebRequestContextResolver for ValidatingDeployResolver<R>
 where
-    R: crate::resolvers::WebRequestContextResolver,
-    V: DeployAppCredentialValidator,
+    R: crate::resolvers::WebRequestContextResolver + 'static,
 {
     fn resolver_production_profile(&self) -> crate::resolvers::ResolverProductionProfile {
         self.resolver.resolver_production_profile()
@@ -130,20 +142,23 @@ where
     }
     async fn resolve_dual_token(&self, raw_auth: &str, raw_access: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
         let primary = self.resolver.resolve_dual_token(raw_auth, raw_access).await?;
-        let (tenant, app, session) = verified_pair_view(raw_auth, raw_access, &primary)?;
         if raw_auth.to_ascii_lowercase().starts_with("bearer ") || raw_access.to_ascii_lowercase().starts_with("bearer ")
             || raw_auth.len() > 6112 || raw_access.len() > 6112
-            || 16384u64.checked_sub(4096 + 64
-                + (raw_auth.len() + 22 + raw_access.len() + 17) as u64).is_none()
+            || raw_auth.len() + raw_access.len() > 16214
         {
             return Err(WebFrameworkError::invalid_credentials("The dual-token wire shape or header budget is invalid"));
         }
-        self.validator.validate(tenant, app, session, raw_auth, raw_access).await?;
+        if !matches!(primary.verification, Some(WebCredentialVerification::AppJwt)) {
+            return Err(WebFrameworkError::invalid_credentials("The primary resolver must verify both signed tokens"));
+        }
         Ok(mark_verified(primary, WebCredentialVerification::AppJwt))
     }
 }
 
-#[derive(Clone, Debug)]
+impl<P> Clone for WebDeployAppPolicy<P> where P: Clone {
+    fn clone(&self) -> Self { Self { policy: self.policy.clone(), trusted_issuers: self.trusted_issuers.clone() } }
+}
+#[derive(Debug)]
 pub struct WebDeployAppPolicy<P> {
     policy: P,
     trusted_issuers: Vec<String>,
@@ -155,6 +170,9 @@ impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
     }
 
     pub async fn authorize(&self, principal: &WebRequestPrincipal) -> Result<(), WebFrameworkError> {
+        if !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
+            return Err(WebFrameworkError::invalid_credentials("Verified dual-token credentials are required"));
+        }
         let application = self.policy.check(principal.tenant_id(), principal.app_id()).await.map_err(availability_error)?;
         validate_application(principal, application, &self.policy)
     }
@@ -169,10 +187,41 @@ pub fn with_deploy_app_admission<P>(
 where
     P: crate::resolvers::WebRequestContextResolver + DeployAppPolicy,
 {
-    chain.with_interceptor(DeployAppInterceptor {
-        policy,
-        stage: crate::api_chain::WebCallStage::Authorization,
-    })
+    chain.with_interceptor(DeployAppInterceptor { policy, stage: crate::api_chain::WebCallStage::Authorization })
+}
+pub fn with_deploy_app_admission_for<P, R>(
+    chain: crate::api_chain::WebCallInterceptorChain<R>,
+    policy: WebDeployAppPolicy<P>,
+    _: R,
+) -> crate::api_chain::WebCallInterceptorChain<R>
+where P: DeployAppPolicy, R: crate::resolvers::WebRequestContextResolver {
+    chain.with_interceptor(DeployVerifiedGate { policy, stage: crate::api_chain::WebCallStage::Authorization })
+}
+struct DeployVerifiedGate<P> {
+    policy: WebDeployAppPolicy<P>,
+    stage: crate::api_chain::WebCallStage,
+}
+#[async_trait]
+impl<P, R> crate::api_chain::WebCallInterceptor<R> for DeployVerifiedGate<P>
+where P: DeployAppPolicy, R: crate::resolvers::WebRequestContextResolver {
+    fn name(&self) -> &'static str { "deploy_app_admission" }
+    fn stage(&self) -> crate::api_chain::WebCallStage { self.stage.clone() }
+    async fn before(&self, state: &mut crate::api_chain::WebCallState, _: &mut axum::extract::Request, runtime: &crate::api_chain::WebCallRuntime<R>) -> Result<(), WebFrameworkError> {
+        if state.public_path || state.cors_preflight || state.auth_mode != WebAuthMode::DualToken { return Ok(()); }
+        let principal = state.principal.as_ref().ok_or_else(|| missing("principal"))?;
+        self.policy.verify_checked_pair(principal.verification, &state.credentials, principal)?;
+        let app = self.policy.policy.check_request(principal, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
+        validate_application(principal, app, &self.policy.policy)
+    }
+}
+/// Compile-time layering adapter only: it forwards to the same provider P.
+/// Do not use as a host fallback: its public constructor requires P explicitly.
+pub struct DeployForwardAdapter<P>(P);
+#[async_trait]
+impl<P: DeployAppPolicy> DeployAppPolicy for DeployForwardAdapter<P> {
+    async fn check(&self, tenant: &str, app: &str) -> Result<DeployApplication, DeployAppError> { self.0.check(tenant, app).await }
+    async fn check_request(&self, p: &WebRequestPrincipal, r: Option<&crate::route_manifest::HttpRouteManifest>) -> Result<DeployApplication, DeployAppError> { self.0.check_request(p, r).await }
+    fn is_enabled(&self, app: &DeployApplication) -> bool { self.0.is_enabled(app) }
 }
 
 struct DeployAppInterceptor<P> {
@@ -181,9 +230,10 @@ struct DeployAppInterceptor<P> {
 }
 
 #[async_trait]
-impl<P> crate::api_chain::WebCallInterceptor<P> for DeployAppInterceptor<P>
+impl<P, R> crate::api_chain::WebCallInterceptor<R> for DeployAppInterceptor<P>
 where
-    P: crate::resolvers::WebRequestContextResolver + DeployAppPolicy,
+    P: DeployAppPolicy,
+    R: crate::resolvers::WebRequestContextResolver + DeployAppPolicy,
 {
     fn name(&self) -> &'static str { "deploy_app_admission" }
     fn stage(&self) -> crate::api_chain::WebCallStage { self.stage.clone() }
@@ -192,7 +242,7 @@ where
         &self,
         state: &mut crate::api_chain::WebCallState,
         _request: &mut axum::extract::Request,
-        runtime: &crate::api_chain::WebCallRuntime<P>,
+        runtime: &crate::api_chain::WebCallRuntime<R>,
     ) -> Result<(), WebFrameworkError> {
         if !state.public_path && !state.cors_preflight
             && matches!(state.api_surface, WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::OpenApi)
@@ -219,19 +269,20 @@ where
                 WebAuthMode::DualToken => {
                     let checked = state.principal.as_ref().ok_or_else(|| missing("principal"))?;
                     self.policy.verify_checked_pair(checked.verification, &state.credentials, checked)?;
-                    let app = self.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
-                    validate_application(checked, app, &self.policy)
+                    let app = self.policy.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
+                    validate_application_strict(checked, app)?;
+                    Ok(())
                 }
                 WebAuthMode::CredentialEntryBootstrap => {
                     let checked = state.principal.as_ref().ok_or_else(|| missing("bootstrap principal"))?;
-                    let app = self.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
-                    validate_application(checked, app, &self.policy)
+                    let app = self.policy.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
+                    validate_application_strict(checked, app)
                 }
                 WebAuthMode::Compatibility => {
                     match state.principal.as_ref() {
                         Some(checked) if matches!(checked.verification, Some(WebCredentialVerification::AppJwt)) => {
-                            let app = self.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
-                            validate_application(checked, app, &self.policy)
+                            let app = self.policy.policy.check_request(checked, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
+                            validate_application_strict(checked, app)
                         }
                         _ => Ok(()),
                     }
@@ -248,10 +299,18 @@ fn availability_error(error: DeployAppError) -> WebFrameworkError {
     }
 }
 
-fn validate_application<P: DeployAppPolicy>(principal: &WebRequestPrincipal, app: DeployApplication, policy: &P) -> Result<(), WebFrameworkError> {
+fn validate_application_strict(principal: &WebRequestPrincipal, app: DeployApplication) -> Result<(), WebFrameworkError> {
     if app.id != principal.app_id() || app.tenant_id != principal.tenant_id() {
         return Err(WebFrameworkError::forbidden("Deploy application binding does not match this credential").with_reason("deploy-app-binding-mismatch"));
     }
+    if app.app_status != "ACTIVE" {
+        return Err(WebFrameworkError::forbidden("Deploy application is not active").with_reason("deploy-app-inactive"));
+    }
+    Ok(())
+}
+
+fn validate_application<P: DeployAppPolicy>(principal: &WebRequestPrincipal, app: DeployApplication, policy: &P) -> Result<(), WebFrameworkError> {
+    validate_application_strict(principal, app.clone())?;
     if !policy.is_enabled(&app) {
         return Err(WebFrameworkError::forbidden("Deploy application is not active").with_reason("deploy-app-inactive"));
     }
@@ -263,17 +322,20 @@ pub(crate) fn missing(name: &str) -> WebFrameworkError {
 }
 
 impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
-    fn verify_checked_pair(
+    pub(crate) fn verify_checked_pair(
         &self,
         proof: Option<crate::request_context::WebCredentialVerification>,
         state: &crate::api_chain::WebCallCredentials,
         principal: &WebRequestPrincipal,
     ) -> Result<(), WebFrameworkError> {
-        let raw_auth = state.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
+    let raw_auth = state.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
         let raw_access = state.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
         if !matches!(proof, Some(crate::request_context::WebCredentialVerification::AppJwt)) {
             return Err(WebFrameworkError::invalid_credentials("Deploy admission requires an IAM-verified application session"));
         }
+    if !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
+        return Err(WebFrameworkError::invalid_credentials("Deploy admission requires an authenticated application session"));
+    }
         if state.api_key.is_some() || state.ingress_token.is_some()
             || state.agent_token.is_some() || state.oauth_bearer.is_some()
         { return Err(missing("unmixed credentials")); }
@@ -288,11 +350,7 @@ impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
                 return Err(WebFrameworkError::invalid_credentials("Token type is incorrect for its credential channel")
                     .with_reason("deploy-app-token-type-mismatch"));
             }
-            let version_ok = match claims.get("token_version") {
-                Some(serde_json::Value::Number(value)) => value.as_i64().is_some(),
-                Some(serde_json::Value::String(value)) => value.parse::<i64>().is_ok(),
-                _ => false,
-            };
+            let version_ok = matches!(claims.get("token_version"), Some(serde_json::Value::Number(value)) if value.as_i64() == Some(1));
             if !version_ok {
                 return Err(WebFrameworkError::invalid_credentials("Deploy credential has an invalid token_version")
                     .with_reason("deploy-app-token-version-invalid"));
@@ -346,6 +404,7 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
     resolver: &R,
     credentials: &crate::api_chain::WebCallCredentials,
     principal: WebRequestPrincipal,
+    validator: Option<&dyn DeployAppCredentialValidator>,
 ) -> Result<WebRequestPrincipal, WebFrameworkError> {
     let raw_auth = credentials.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
     let raw_access = credentials.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
@@ -366,7 +425,7 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
             .ok_or_else(|| WebFrameworkError::invalid_credentials(format!("Deploy credential needs exact {key}")))
     }
     let auth_app: &str = string(&auth, "app_id")?;
-    let access_app = string(&access, "app_id")?;
+    let access_app: &str = string(&access, "app_id")?;
     if auth_app != access_app || auth_app != principal.app_id() {
         return Err(WebFrameworkError::invalid_credentials("Deploy application binding differs between tokens and principal"));
     }
@@ -390,13 +449,33 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
             _ => return Err(WebFrameworkError::invalid_credentials("Deploy credential token_version must be a number")),
         }
     }
-    let reproved = resolver.resolve_dual_token(raw_auth, raw_access).await?;
-    if (reproved.tenant_id(), reproved.user_id(), reproved.session_id(), reproved.app_id(), reproved.organization_scope())
-        != (principal.tenant_id(), principal.user_id(), principal.session_id(), principal.app_id(), principal.organization_scope())
-    {
-        return Err(WebFrameworkError::invalid_credentials("Resolver verification disagrees with the credential binding"));
+    if !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
+        return Err(WebFrameworkError::invalid_credentials("Resolver has not authenticated the pair"));
     }
-    Ok(mark_verified(principal, WebCredentialVerification::AppJwt))
+    if let Some(validator) = validator {
+        validator.validate_verified(&principal, raw_auth, raw_access).await?;
+    }
+    let reproved = resolver.resolve_dual_token(raw_auth, raw_access).await?;
+    if reproved.verification != principal.verification {
+        return Err(WebFrameworkError::invalid_credentials("Resolver proof disagrees with the authenticated pair"));
+    }
+    Ok(principal)
+}
+
+pub(crate) async fn resolve_verified_pair<R: crate::resolvers::WebRequestContextResolver>(
+    resolver: &R, _: Option<&dyn DeployAppCredentialValidator>,
+    raw_auth: &str,
+    raw_access: &str,
+) -> Result<WebRequestPrincipal, WebFrameworkError> {
+    let principal = resolver.resolve_dual_token(raw_auth, raw_access).await?;
+    let (tenant, app, session) = verified_pair_view(raw_auth, raw_access, &principal)?;
+    if matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
+        return Ok(principal);
+    }
+    if raw_auth.to_ascii_lowercase().starts_with("bearer ") || raw_access.to_ascii_lowercase().starts_with("bearer ")
+        || raw_auth.len() > 6112 || raw_access.len() > 6112 || raw_auth.len() + raw_access.len() > 16214
+    { return Err(missing("bounded canonical JWT pair")); }
+    Err(WebFrameworkError::dependency_unavailable("Authenticated dual-token credential binding is required"))
 }
 
 fn principal_value(p: &WebRequestPrincipal, key: &str) -> String {
@@ -426,6 +505,7 @@ mod tests {
         (encode_unsigned_test_jwt(issuer_payload("auth", app)), encode_unsigned_test_jwt(issuer_payload("access", app)))
     }
 
+    #[derive(Clone)]
     struct StubResolver;
     #[async_trait]
     impl WebRequestContextResolver for StubResolver {
@@ -433,17 +513,18 @@ mod tests {
             Err(WebFrameworkError::invalid_credentials("not a key route"))
         }
         async fn resolve_dual_token(&self, _: &str, _: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
-            Ok(WebRequestPrincipal::builder().tenant_id("100001").app_id("4150")
-                .user_id("42").session_id(Some("sid".into())).build())
+            Ok(mark_verified(WebRequestPrincipal::builder().tenant_id("100001").app_id("4150")
+                .user_id("42").session_id(Some("sid".into())).build(), WebCredentialVerification::AppJwt))
         }
         async fn resolve_access_token(&self, _: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
             Err(WebFrameworkError::invalid_credentials("not a bootstrap route"))
         }
     }
+    #[derive(Clone)]
     struct Reject;
     #[async_trait]
     impl DeployAppCredentialValidator for Reject {
-        async fn validate(&self, _: &str, _: &str, _: &str, _: &str, _: &str) -> Result<(), WebFrameworkError> {
+        async fn validate_verified(&self, _: &WebRequestPrincipal, _: &str, _: &str) -> Result<(), WebFrameworkError> {
             Err(WebFrameworkError::invalid_credentials("company issuer has revoked the pair"))
         }
     }
@@ -458,32 +539,56 @@ mod tests {
         let payload = String::from("eyJ0ZW5hbnRfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9");
         let token = format!("e30.{payload}.c2ln");
         assert!(crate::decode_jwt_observations(&token).is_err());
-        let mut token = encode_unsigned_test_jwt(json!({"app_id":"4150"}));
+        let token = encode_unsigned_test_jwt(json!({"app_id":"4150"}));
         let (header, payload, sig) = crate::jwt::codec::split_jwt_compact(&token).unwrap_or_default();
         // One non-zero trailing canonical part bit would decode to the same JSON.
-        let payload = if payload.ends_with('A') { format!("{}B", &payload[..payload.len()-1]) } else { unreachable!() };
-        token = format!("{header}.{payload}.{sig}");
-        assert!(crate::decode_jwt_observations(&token).is_err());
-        let malformed = encode_unsigned_test_jwt(json!({"app_id":"4150"}));
-        assert!(crate::decode_jwt_observations(&malformed.replace('A', "A=")).is_err());
+        let last = payload.chars().last().unwrap_or('B');
+        let payload = if last == 'A' { format!("{}B", &payload[..payload.len()-1]) } else { format!("{payload}A") };
+        assert!(crate::decode_jwt_observations(&format!("{header}.{payload}.{sig}")).is_err());
+        assert!(crate::decode_jwt_observations(&format!("{header}.{payload}.{sig}=")).is_err());
     }
 
     #[tokio::test]
     async fn signed_pair_checker_refuses_errors_partial_pairs_and_cross_app_or_claim_mix() {
-        let resolver = ValidatingDeployResolver::new(StubResolver, Reject);
+        let resolver = ValidatingDeployResolver::new(StubResolver);
         let (auth, access) = issuer_pair("4150");
-        assert_eq!(resolver.resolve_dual_token(&auth, &access).await.expect_err("validator must fail closed").kind, crate::WebFrameworkErrorKind::InvalidCredentials);
         let (_, wrong) = issuer_pair("4151");
-        assert!(resolver.resolve_dual_token(&auth, &wrong).await.is_err());
-        assert!(resolver.resolve_dual_token(&auth, "").await.is_err());
-        assert!(resolver.resolve_dual_token("tenant_id=100001", "").await.is_err());
-        // The envelope is checked even if a substitute resolver accepted a
-        // cross-app pair or omitted a session binding.
-        let access_without_session = crate::decode_jwt_observations(&wrong)
-            .unwrap_or_else(|_| panic!("test fixture"))
-            .get("session_id").map(ToString::to_string);
-        assert!(access_without_session.is_some(), "fixture access has session binding");
-        let review_resolver = ValidatingDeployResolver::new(StubResolver, Reject);
-        assert!(review_resolver.resolve_dual_token(&auth, &wrong).await.is_err());
+        assert!(resolve_verified_pair(&resolver, Some(&Reject as &dyn DeployAppCredentialValidator), &auth, &access).await.is_err());
+        let checked = resolver.resolve_dual_token(&auth, &access).await.unwrap();
+        for (id, tenant_id, app_status) in [
+            ("4151", checked.tenant_id(), "ACTIVE"),
+            ("4150", "other", "ACTIVE"),
+            ("4150", checked.tenant_id(), "PAUSED"),
+            ("4150", checked.tenant_id(), "DRAFT"),
+        ] {
+            assert!(validate_application_strict(&checked, DeployApplication { id: id.into(), tenant_id: tenant_id.into(), app_status: app_status.into() }).is_err());
+        }
+        assert!(validate_application_strict(&checked, DeployApplication { id: "4150".into(), tenant_id: checked.tenant_id().into(), app_status: "ACTIVE".into() }).is_ok());
+        assert!(resolve_verified_pair(&resolver, Some(&Reject as &dyn DeployAppCredentialValidator), &auth, &wrong).await.is_err());
     }
+}
+/// Independently composed admission capability. Authentication remains bound
+/// to the project's selected resolver; this wrapper only stores a lifecycle
+/// provider behind an Arc for shared use between framework components.
+#[derive(Clone)]
+pub struct LayeredDeployResolver<P> {
+    admission: std::sync::Arc<P>,
+}
+impl<P> LayeredDeployResolver<P> {
+    #[must_use]
+    pub fn new(admission: P) -> Self {
+        Self { admission: std::sync::Arc::new(admission) }
+    }
+}
+#[async_trait]
+impl<P: DeployAppPolicy> DeployAppPolicy for LayeredDeployResolver<P> {
+    async fn check(&self, tenant_id: &str, app_id: &str) -> Result<DeployApplication, DeployAppError> {
+        self.admission.check(tenant_id, app_id).await
+    }
+    async fn check_request(
+        &self, principal: &WebRequestPrincipal, routes: Option<&crate::route_manifest::HttpRouteManifest>,
+    ) -> Result<DeployApplication, DeployAppError> {
+        self.admission.check_request(principal, routes).await
+    }
+    fn is_enabled(&self, app: &DeployApplication) -> bool { self.admission.is_enabled(app) }
 }

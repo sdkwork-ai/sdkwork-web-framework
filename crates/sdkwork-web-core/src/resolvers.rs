@@ -119,6 +119,20 @@ pub trait ApiKeyLookupService: Clone + Send + Sync + 'static {
 }
 
 #[async_trait]
+impl<R: WebRequestContextResolver> WebRequestContextResolver for std::sync::Arc<R> {
+    fn resolver_production_profile(&self) -> ResolverProductionProfile { (**self).resolver_production_profile() }
+    fn jwt_production_claim_policy(&self) -> Option<JwtProductionClaimPolicy> { (**self).jwt_production_claim_policy() }
+    fn uses_default_api_key_lookup(&self) -> bool { (**self).uses_default_api_key_lookup() }
+    fn uses_default_oauth_token_lookup(&self) -> bool { (**self).uses_default_oauth_token_lookup() }
+    async fn resolve_api_key(&self, raw_api_key: &str) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_api_key(raw_api_key).await }
+    async fn resolve_dual_token(&self, raw_auth_token: &str, raw_access_token: &str) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_dual_token(raw_auth_token, raw_access_token).await }
+    async fn resolve_access_token(&self, raw_access_token: &str) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_access_token(raw_access_token).await }
+    async fn resolve_oauth_bearer(&self, raw_bearer_token: &str) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_oauth_bearer(raw_bearer_token).await }
+    async fn resolve_bearer_auth_token(&self, raw_bearer_token: &str) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_bearer_auth_token(raw_bearer_token).await }
+    async fn resolve_compatibility(&self, external_protocol_id: &str, credentials: &[CompatibilityCredential]) -> Result<WebRequestPrincipal, WebFrameworkError> { (**self).resolve_compatibility(external_protocol_id, credentials).await }
+}
+
+#[async_trait]
 pub trait OAuthTokenLookupService: Clone + Send + Sync + 'static {
     async fn lookup_oauth_token(
         &self,
@@ -251,7 +265,7 @@ where
             auth.session_id.as_deref(),
             access.session_id.as_deref(),
         )?;
-        if auth.session_id.is_none() {
+        if auth.session_id.is_none() || access.session_id.is_none() {
             return Err(WebFrameworkError::invalid_credentials("A dual-token pair requires a session_id on both tokens"));
         }
         require_optional_match(
@@ -288,6 +302,10 @@ where
             return Err(WebFrameworkError::invalid_credentials(
                 "auth token and access token login_scope contexts do not match",
             ));
+        }
+        if auth.metadata.get("exp").is_some_and(|value| !value.parse::<i64>().is_ok_and(|v| v > 0))
+            || access.metadata.get("exp").is_some_and(|value| !value.parse::<i64>().is_ok_and(|v| v > 0)) {
+            return Err(WebFrameworkError::invalid_credentials("interactive dual tokens require a concrete expiry"));
         }
 
         let tenant_id = auth

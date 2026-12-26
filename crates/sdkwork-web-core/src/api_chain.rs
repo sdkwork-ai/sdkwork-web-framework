@@ -53,6 +53,7 @@ pub enum WebCallStage {
     Idempotency,
     RequestContextResolution,
     Authentication,
+    CredentialBinding,
     Authorization,
     TenantIsolation,
     ContextInjection,
@@ -61,7 +62,7 @@ pub enum WebCallStage {
     ResponseIdentity,
 }
 
-pub const STANDARD_STAGE_ORDER: [WebCallStage; 18] = [
+pub const STANDARD_STAGE_ORDER: [WebCallStage; 19] = [
     WebCallStage::RequestIdentity,
     WebCallStage::SurfaceClassification,
     WebCallStage::Cors,
@@ -73,6 +74,7 @@ pub const STANDARD_STAGE_ORDER: [WebCallStage; 18] = [
     WebCallStage::Idempotency,
     WebCallStage::RequestContextResolution,
     WebCallStage::Authentication,
+    WebCallStage::CredentialBinding,
     WebCallStage::Authorization,
     WebCallStage::TenantIsolation,
     WebCallStage::ContextInjection,
@@ -87,7 +89,6 @@ pub struct WebCallCredentials {
     pub auth_token: Option<String>,
     pub access_token: Option<String>,
     pub api_key: Option<String>,
-    pub lease_credential: Option<String>,
     pub ingress_token: Option<String>,
     /// OAuth bearer for open-api when `Authorization: Bearer` is present without `Access-Token`.
     pub oauth_bearer: Option<String>,
@@ -153,6 +154,7 @@ where
     R: WebRequestContextResolver + Clone,
 {
     pub resolver: R,
+    pub credential_validator: Option<Arc<dyn crate::deploy_app::DeployAppCredentialValidator>>,
     pub profile: WebRequestContextProfile,
     pub security_policy: SecurityPolicy,
     pub domain_injectors: Vec<Arc<dyn DomainContextInjector>>,
@@ -194,6 +196,7 @@ where
     pub fn development(resolver: R) -> Self {
         Self {
             resolver,
+            credential_validator: None,
             profile: WebRequestContextProfile::default(),
             security_policy: SecurityPolicy::default(),
             domain_injectors: Vec::new(),
@@ -461,7 +464,6 @@ impl WebCallState {
                 auth_token: bearer,
                 access_token,
                 api_key: api_key(headers),
-                lease_credential: None,
                 ingress_token: ingress_token(headers),
                 oauth_bearer,
                 agent_token: agent_token(headers),
@@ -697,6 +699,9 @@ where
             ))
             .with_interceptor(StandardWebCallInterceptor::new(
                 StandardWebCallInterceptorKind::Authentication,
+            ))
+            .with_interceptor(StandardWebCallInterceptor::new(
+                StandardWebCallInterceptorKind::CredentialBinding,
             ))
             .with_interceptor(StandardWebCallInterceptor::new(
                 StandardWebCallInterceptorKind::Authorization,

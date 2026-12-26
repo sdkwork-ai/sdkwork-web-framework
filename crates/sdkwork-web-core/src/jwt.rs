@@ -207,11 +207,76 @@ pub fn decode_jwt_observations(jwt: &str) -> Result<BTreeMap<String, Value>, Web
     let payload_json = std::str::from_utf8(&payload_bytes)
         .map_err(|_| WebFrameworkError::invalid_credentials("malformed JWT payload"))?;
     let mut deserializer = serde_json::Deserializer::from_str(payload_json);
-    let claims = serde::Deserialize::deserialize(&mut deserializer)
+    let parse_value = |deserializer: &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>| -> Result<Value, serde_json::Error> {
+        #[derive(Default)]
+        struct RejectDuplicateKeys;
+        impl<'de> serde::Deserialize<'de> for RejectDuplicateKeys {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Visitor;
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = RejectDuplicateKeys;
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        formatter.write_str("unique JSON object keys")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                        let mut keys = std::collections::BTreeSet::new();
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if !keys.insert(key.into_owned()) {
+                                return Err(serde::de::Error::custom("duplicate JSON object key"));
+                            }
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                        Ok(RejectDuplicateKeys)
+                    }
+                }
+                deserializer.deserialize_map(Visitor)
+            }
+        }
+        struct StrictValue(Value);
+        impl<'de> serde::Deserialize<'de> for StrictValue {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct Visitor;
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = StrictValue;
+                    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        formatter.write_str("JSON without duplicate keys")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                        let mut pairs = serde_json::Map::new();
+                        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if pairs.contains_key(key.as_ref()) {
+                                return Err(serde::de::Error::custom("duplicate JSON object key"));
+                            }
+                            pairs.insert(key.into_owned(), map.next_value::<StrictValue>()?.0);
+                        }
+                        Ok(StrictValue(Value::Object(pairs)))
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                        let mut values = Vec::new();
+                        while let Some(StrictValue(item)) = seq.next_element()? { values.push(item); }
+                        Ok(StrictValue(Value::Array(values)))
+                    }
+                    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> { Ok(StrictValue(Value::Bool(value))) }
+                    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> { Ok(StrictValue(Value::from(value))) }
+                    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> { Ok(StrictValue(Value::from(value))) }
+                    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> { Ok(StrictValue(Value::from(value))) }
+                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> { Ok(StrictValue(Value::String(value.to_owned()))) }
+                    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> { Ok(StrictValue(Value::String(value))) }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(StrictValue(Value::Null)) }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> { Ok(StrictValue(Value::Null)) }
+                    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) }
+                }
+                deserializer.deserialize_any(Visitor)
+            }
+        }
+        let _ = RejectDuplicateKeys;
+        let StrictValue(value) = <StrictValue as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(value)
+    };
+    let claims = parse_value(&mut deserializer)
         .map_err(|_| WebFrameworkError::invalid_credentials("malformed or duplicate JWT claims"))?;
     deserializer.end()
         .map_err(|_| WebFrameworkError::invalid_credentials("trailing JWT payload data"))?;
-    if !matches!(claims, Value::Object(_)) { return Err(WebFrameworkError::invalid_credentials("JWT payload must be an object")); }
     let object = claims.as_object().ok_or_else(|| WebFrameworkError::invalid_credentials("JWT payload must be an object"))?;
     Ok(object.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
 }
@@ -476,5 +541,37 @@ mod tests {
             .verify_and_decode_claims(&token)
             .expect_err("bad signature");
         assert_eq!(WebFrameworkErrorKind::InvalidCredentials, error.kind);
+    }
+
+    #[test]
+    fn token_observation_and_verification_reject_noncanonical_encoding_and_duplicates() {
+        let valid = crate::jwt_fixtures::encode_unsigned_test_jwt(json!({"app_id":"4150"}));
+        let (header, payload, sig) = codec::split_jwt_compact(&valid).expect("fixture shape");
+        for malformed in [
+            format!("{header}.{payload}.{sig}="),
+            format!("{header}.{payload}.{sig}.extra"),
+            format!("{header}++.{payload}.{sig}"),
+            format!("{header}.{payload}.c2ln="),
+            format!("{header}.e30=.{sig}"),
+            "e30.eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9.c2ln".replace("eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9", "eyJhcHBfaWQiOiJhIiwiYXBwX2lkIjoiYiJ9"),
+            format!("{header}.{payload}=.{sig}"),
+        ] {
+            assert!(decode_jwt_observations(&malformed).is_err(), "noncanonical token accepted: {malformed}");
+            assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&malformed).is_err());
+        }
+        // Only payload trailing bits must be zero; changing unused bits keeps the same JSON but changes bytes.
+        let symbol = payload.chars().last().expect("payload character");
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".iter().position(|ch| *ch == symbol as u8).expect("base64url");
+        if value % 16 != 0 {
+            let last = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[value - value % 16] as char;
+            let mutated = format!("{header}.{}{last}.{sig}", &payload[..payload.len() - 1]);
+            assert_eq!(codec::decode_base64url_json(&payload).ok(), codec::decode_base64url_json(&mutated[header.len()+1..header.len()+payload.len()]).ok());
+            assert!(decode_jwt_observations(&mutated).is_err());
+            assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&mutated).is_err());
+        }
+        let duplicate = format!("{header}.eyJhcHBfaWQiOiIxIiwiYXBwX2lkIjoiMiJ9.{sig}");
+        assert_eq!(codec::decode_base64url_json("eyJhcHBfaWQiOiIxIiwiYXBwX2lkIjoiMiJ9").expect("baseline parser").get("app_id").and_then(|v| v.as_str()), Some("2"));
+        assert!(decode_jwt_observations(&duplicate).is_err());
+        assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&duplicate).is_err());
     }
 }

@@ -603,7 +603,7 @@ impl HostedApiAssembly {
         R: WebRequestContextResolver + Clone + Any,
     {
         let Self {
-            owners, router, route_manifest, openapi, public_documents,
+            owners, router, route_manifest, openapi,
             permission_catalog, domain_context_injectors, readiness_check, ..
         } = self;
         let mut framework = framework
@@ -619,7 +619,6 @@ impl HostedApiAssembly {
             path: COMPOSED_OPENAPI_PATH,
             document: Arc::new(openapi.clone()),
         }];
-        document_mounts.extend(public_documents);
         Self {
             anonymous_router: Router::new(),
             owners,
@@ -630,6 +629,28 @@ impl HostedApiAssembly {
 }
 
 impl ComposedApiAssembly {
+    /// Moves the selected assembly's route/documents into a host with its own
+    /// admitted framework builder. Extra owner documents remain public assets.
+    #[must_use]
+    pub fn with_framework_builder<R>(self, framework: WebFrameworkBuilder<R>) -> HostedApiAssembly
+    where
+        R: WebRequestContextResolver + Clone + Any,
+    {
+        let public_documents = self.public_documents.clone();
+        let mut hosted = HostedApiAssembly {
+            anonymous_router: Router::new(), owners: Vec::new(), router: Router::new(),
+            route_manifest: self.route_manifest.clone(), openapi: self.openapi.clone(),
+            permission_catalog: self.permission_catalog.clone(),
+            domain_context_injectors: self.domain_context_injectors.clone(),
+            readiness_check: self.readiness_check.clone(),
+        }.with_framework_builder(framework);
+        // The common builder owns composed OpenAPI routing; this adapter only
+        // carries the additional selected owner documents as public static files.
+        if !public_documents.is_empty() {
+            hosted.router = mount_openapi_json(hosted.router, &public_documents);
+        }
+        hosted
+    }
     pub fn try_compose(
         title: &str,
         contributions: Vec<ApiAssemblyContribution>,

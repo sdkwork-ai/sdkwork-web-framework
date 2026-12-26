@@ -160,14 +160,19 @@ where
         self
     }
 
-    pub fn with_operation_admission(
+    pub fn with_operation_admission<P>(
         mut self,
-        admission: Arc<dyn sdkwork_web_core::DeployAppPolicy>,
+        admission: P,
         trusted_issuers: Vec<String>,
-    ) -> Self {
-        self.call_chain = sdkwork_web_core::with_deploy_app_admission(
-            self.call_chain,
-            sdkwork_web_core::WebDeployAppPolicy::new(admission, trusted_issuers),
+    ) -> Self
+    where
+        P: sdkwork_web_core::DeployAppPolicy,
+    {
+        let policy = sdkwork_web_core::WebDeployAppPolicy::new(
+            Arc::new(sdkwork_web_core::LayeredDeployResolver::new(admission)), trusted_issuers,
+        );
+        self.call_chain = sdkwork_web_core::with_deploy_app_admission_for(
+            self.call_chain, policy, self.runtime.resolver.clone(),
         );
         self
     }
@@ -175,7 +180,41 @@ where
     pub fn runtime(&self) -> &WebCallRuntime<R> {
         &self.runtime
     }
+
+    pub fn into_resolver(self) -> R { self.runtime.resolver }
+
+    pub fn into_runtime(self) -> WebCallRuntime<Arc<R>> {
+        WebCallRuntime {
+            resolver: Arc::new(self.runtime.resolver), profile: self.runtime.profile, security_policy: self.runtime.security_policy,
+            credential_validator: self.runtime.credential_validator, domain_injectors: self.runtime.domain_injectors,
+            authorization: self.runtime.authorization, tenant_isolation: self.runtime.tenant_isolation,
+            rate_limit_store: self.runtime.rate_limit_store, idempotency_store: self.runtime.idempotency_store,
+            audit_emitter: self.runtime.audit_emitter, security_event_emitter: self.runtime.security_event_emitter,
+            rate_limit_resolver: self.runtime.rate_limit_resolver, dynamic_cors_policy_source: self.runtime.dynamic_cors_policy_source,
+            dynamic_rate_limit_policy_source: self.runtime.dynamic_rate_limit_policy_source,
+            dynamic_tenant_runtime_profile_source: self.runtime.dynamic_tenant_runtime_profile_source,
+            concurrent_admission_store: self.runtime.concurrent_admission_store, optional_features: self.runtime.optional_features,
+            route_manifest: self.runtime.route_manifest, metrics: self.runtime.metrics,
+            open_api_scheme_detector: self.runtime.open_api_scheme_detector, open_api_bearer_classifier: self.runtime.open_api_bearer_classifier,
+            request_timeout: self.runtime.request_timeout,
+        }
+    }
+
+    pub fn with_deploy_credential_validator_proof(mut self, validator: Arc<dyn sdkwork_web_core::DeployAppCredentialValidator>) -> Self {
+        self.runtime.credential_validator = Some(validator);
+        self
+    }
+
+    pub fn from_runtime(_: R, runtime: WebCallRuntime<Arc<R>>) -> Self where R: Clone {
+        let resolver = Arc::try_unwrap(runtime.resolver).unwrap_or_else(|shared| shared.as_ref().clone());
+        let mut layer = Self::new(resolver);
+        layer.runtime.credential_validator = runtime.credential_validator;
+        layer
+    }
+
+
 }
+
 
 pub type AppRequestContextLayer<R> = WebFrameworkLayer<R>;
 

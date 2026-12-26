@@ -33,6 +33,7 @@ where
     profile: WebRequestContextProfile,
     security_policy: SecurityPolicy,
     call_chain: Option<WebCallInterceptorChain<R>>,
+    credential_validator: Option<Arc<dyn sdkwork_web_core::DeployAppCredentialValidator>>,
     operation_admission: Option<Arc<dyn sdkwork_web_core::DeployAppPolicy>>,
     trusted_issuers: Vec<String>,
     domain_injectors: Vec<Arc<dyn DomainContextInjector>>,
@@ -190,6 +191,7 @@ where
             profile: WebRequestContextProfile::default(),
             security_policy: SecurityPolicy::default(),
             call_chain: None,
+            credential_validator: None,
             operation_admission: None,
             trusted_issuers: Vec::new(),
             domain_injectors: Vec::new(),
@@ -310,6 +312,15 @@ where
     ) -> Self {
         self.operation_admission = Some(admission);
         self.trusted_issuers = trusted_issuers;
+        self
+    }
+
+    /// The credential validator runs before the independent lifecycle policy;
+    /// the host's chosen authenticated resolver is preserved.
+    pub fn deploy_credential_validator<V>(mut self, validator: V) -> Self
+    where V: sdkwork_web_core::DeployAppCredentialValidator + 'static,
+    {
+        self.credential_validator = Some(Arc::new(validator));
         self
     }
 
@@ -510,7 +521,8 @@ where
                 self.profile.environment.clone(),
             ))
         });
-        let mut layer = WebFrameworkLayer::new(self.resolver)
+        let resolver = self.resolver;
+        let mut layer = WebFrameworkLayer::new(resolver.clone())
             .with_profile(self.profile)
             .with_security_policy(self.security_policy)
             .with_metrics(metrics.clone());
@@ -575,6 +587,7 @@ where
         // `sdkwork_web_core::runtime_region_code()` without threading config.
         // A set-but-invalid value fails the build loudly, like the other
         // startup validations above.
+        let validator = self.credential_validator;
         let region_keys: Vec<&str> = self
             .region_code_env_keys
             .iter()
@@ -589,21 +602,10 @@ where
         }
         tracing::info!(region_code = %region_code, "startup default region registered");
 
-        WebFramework {
-            layer,
-            metrics,
-            readiness_check: self.readiness_check,
-            contract_fallback,
-            skip_infra_metrics: self.skip_infra_metrics,
-            request_timeout: self.request_timeout,
-            shutdown_grace_period: self.shutdown_grace_period,
-            lifecycle: self
-                .lifecycle
-                .unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)),
-            #[cfg(feature = "admin-api")]
-            admin_api_pool: self.admin_api_pool,
-            #[cfg(feature = "admin-api")]
-            admin_policy_caches: self.admin_policy_caches,
+        if let Some(validator) = validator {
+            layer = layer.with_deploy_credential_validator_proof(validator);
         }
+        WebFramework { layer: WebFrameworkLayer::new(layer.into_resolver()), metrics, readiness_check: self.readiness_check, contract_fallback, skip_infra_metrics: self.skip_infra_metrics, request_timeout: self.request_timeout, shutdown_grace_period: self.shutdown_grace_period, lifecycle: self.lifecycle.unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)), #[cfg(feature = "admin-api")] admin_api_pool: self.admin_api_pool, #[cfg(feature = "admin-api")] admin_policy_caches: self.admin_policy_caches }
     }
+
 }
