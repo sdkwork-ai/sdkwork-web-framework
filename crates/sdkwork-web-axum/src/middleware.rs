@@ -160,6 +160,18 @@ where
         self
     }
 
+    pub fn with_operation_admission(
+        mut self,
+        admission: Arc<dyn sdkwork_web_core::DeployAppPolicy>,
+        trusted_issuers: Vec<String>,
+    ) -> Self {
+        self.call_chain = sdkwork_web_core::with_deploy_app_admission(
+            self.call_chain,
+            sdkwork_web_core::WebDeployAppPolicy::new(admission, trusted_issuers),
+        );
+        self
+    }
+
     pub fn runtime(&self) -> &WebCallRuntime<R> {
         &self.runtime
     }

@@ -591,6 +591,44 @@ pub struct HostedApiAssembly {
     pub readiness_check: Arc<dyn ReadinessCheck>,
 }
 
+impl HostedApiAssembly {
+    /// Allows the host to bind additional process infrastructure such as a
+    /// caching admission SPI without duplicating route assembly or auth policy.
+    #[must_use]
+    pub fn with_framework_builder<R>(
+        self,
+        framework: WebFrameworkBuilder<R>,
+    ) -> Self
+    where
+        R: WebRequestContextResolver + Clone + Any,
+    {
+        let Self {
+            owners, router, route_manifest, openapi, public_documents,
+            permission_catalog, domain_context_injectors, readiness_check, ..
+        } = self;
+        let mut framework = framework
+            .route_manifest(route_manifest.clone())
+            .readiness_check(readiness_check.clone());
+        for injector in &domain_context_injectors {
+            framework = framework.domain_injector(Arc::clone(injector));
+        }
+        let framework = framework.build();
+        let router = framework.mount_contract_fallback(router);
+        let router = with_web_request_context(router, framework.layer().clone());
+        let mut document_mounts = vec![OpenApiMount {
+            path: COMPOSED_OPENAPI_PATH,
+            document: Arc::new(openapi.clone()),
+        }];
+        document_mounts.extend(public_documents);
+        Self {
+            anonymous_router: Router::new(),
+            owners,
+            router: framework.mount_process_routes(mount_openapi_json(router, &document_mounts)),
+            route_manifest, openapi, permission_catalog, domain_context_injectors, readiness_check,
+        }
+    }
+}
+
 impl ComposedApiAssembly {
     pub fn try_compose(
         title: &str,

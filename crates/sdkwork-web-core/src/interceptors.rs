@@ -861,16 +861,21 @@ where
                     Some(RouteAuth::OpenApiFlexible)
                 }
             });
-            let (auth_mode, principal) = resolve_open_api_request_context(
+                    let (auth_mode, principal) = resolve_open_api_request_context(
                 &state.credentials,
                 headers,
                 route_auth,
                 runtime.open_api_scheme_detector.as_ref(),
-                &runtime.resolver,
-            )
-            .await?;
-            state.auth_mode = auth_mode;
-            state.principal = Some(principal);
+                        &runtime.resolver,
+                    )
+                    .await?;
+                    state.principal = Some(match auth_mode {
+                        WebAuthMode::DualToken => crate::deploy_app::check_dual_pair(&runtime.resolver, &state.credentials, principal).await?,
+                        WebAuthMode::Compatibility => crate::deploy_app::mark_verified(principal, crate::request_context::WebCredentialVerification::Compatibility),
+                        WebAuthMode::OAuth | WebAuthMode::ApiKey => crate::deploy_app::mark_verified(principal, crate::request_context::WebCredentialVerification::Machine),
+                        _ => principal,
+                    });
+                    state.auth_mode = auth_mode;
         }
         WebApiSurface::InternalApi => {
             if state.route_auth != Some(RouteAuth::IngressToken) {
@@ -886,7 +891,10 @@ where
             })?;
             let access_token = required_non_open_api_access_token(state)?;
             runtime.resolver.resolve_access_token(access_token).await?;
-            state.principal = Some(runtime.resolver.resolve_api_key(ingress_token).await?);
+            state.principal = Some(crate::deploy_app::mark_verified(
+                runtime.resolver.resolve_api_key(ingress_token).await?,
+                crate::request_context::WebCredentialVerification::Machine,
+            ));
             state.auth_mode = WebAuthMode::IngressToken;
         }
         WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::GatewayApi => {
@@ -979,7 +987,10 @@ where
                 })?;
                 let access_token = required_non_open_api_access_token(state)?;
                 runtime.resolver.resolve_access_token(access_token).await?;
-                state.principal = Some(runtime.resolver.resolve_api_key(agent_token).await?);
+                state.principal = Some(crate::deploy_app::mark_verified(
+                    runtime.resolver.resolve_api_key(agent_token).await?,
+                    crate::request_context::WebCredentialVerification::Machine,
+                ));
                 state.auth_mode = WebAuthMode::AgentToken;
                 return Ok(());
             }
@@ -1000,12 +1011,12 @@ where
                 )
                 .with_reason("missing-auth-token")
             })?;
-            state.principal = Some(
+            let principal =
                 runtime
                     .resolver
                     .resolve_dual_token(auth_token, access_token)
-                    .await?,
-            );
+                    .await?;
+            state.principal = Some(crate::deploy_app::check_dual_pair(&runtime.resolver, &state.credentials, principal).await?);
             state.auth_mode = WebAuthMode::DualToken;
         }
         WebApiSurface::Unknown => {

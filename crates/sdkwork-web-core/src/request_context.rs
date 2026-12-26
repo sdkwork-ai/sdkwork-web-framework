@@ -28,6 +28,15 @@ pub enum WebAuthMode {
     Compatibility,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebCredentialVerification {
+    AppJwt,
+    InstallerJwt,
+    TenantCandidate,
+    Machine,
+    Compatibility,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebLoginScope {
@@ -229,6 +238,8 @@ pub struct WebScopeContext {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebRequestPrincipal {
+    #[serde(skip)]
+    pub verification: Option<WebCredentialVerification>,
     pub tenancy: WebTenancyContext,
     pub app: WebAppContext,
     pub subject: WebSubjectContext,
@@ -524,6 +535,7 @@ impl WebRequestPrincipalBuilder {
             .login_scope
             .unwrap_or_else(|| WebLoginScope::from_organization_id(Some(&organization_id)));
         WebRequestPrincipal {
+            verification: None,
             tenancy: WebTenancyContext {
                 tenant_id: self.tenant_id.unwrap_or_default(),
                 organization_id: Some(organization_id),
@@ -689,6 +701,13 @@ pub fn permission_code_matches(granted: &str, required: &str) -> bool {
 }
 
 impl WebLoginScope {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tenant => "TENANT",
+            Self::Organization => "ORGANIZATION",
+        }
+    }
+
     pub fn from_organization_id(organization_id: Option<&str>) -> Self {
         match organization_id.map(str::trim) {
             Some(value) if !value.is_empty() && value != "0" => Self::Organization,

@@ -87,6 +87,7 @@ pub struct WebCallCredentials {
     pub auth_token: Option<String>,
     pub access_token: Option<String>,
     pub api_key: Option<String>,
+    pub lease_credential: Option<String>,
     pub ingress_token: Option<String>,
     /// OAuth bearer for open-api when `Authorization: Bearer` is present without `Access-Token`.
     pub oauth_bearer: Option<String>,
@@ -460,6 +461,7 @@ impl WebCallState {
                 auth_token: bearer,
                 access_token,
                 api_key: api_key(headers),
+                lease_credential: None,
                 ingress_token: ingress_token(headers),
                 oauth_bearer,
                 agent_token: agent_token(headers),

@@ -42,6 +42,11 @@ pub use crate::constants::{
 pub use crate::context_injection::{
     inject_web_request_context, inject_web_request_context_with_credentials, DomainContextInjector,
 };
+pub use crate::deploy_app::{
+    DeployAppCredentialValidator, ValidatingDeployResolver,
+    with_deploy_app_admission, DeployAppError, DeployAppPolicy, WebDeployAppPolicy, DeployApplication,
+};
+pub use crate::request_context::WebCredentialVerification;
 pub use crate::cors_policy::{
     ensure_process_cors_policy_source, invalidate_process_cors_policy_cache, merge_cors_policies,
     process_cors_policy_epoch, process_cors_policy_source, set_process_cors_policy_source,
@@ -61,6 +66,7 @@ pub use crate::interceptors::{
     StandardWebCallInterceptorKind as StandardApiCallInterceptorKind,
 };
 pub use crate::jwt::{
+    decode_jwt_observations,
     is_hmac_sha256_jwt_verifier, is_payload_only_jwt_verifier, uses_global_shared_jwt_verifier,
     validate_production_jwt_verifier, HmacSha256JwtVerifier, JwtVerifier, PayloadOnlyJwtVerifier,
     StrictJwtVerifier, VerifyingAccessTokenParser, VerifyingAuthTokenParser,

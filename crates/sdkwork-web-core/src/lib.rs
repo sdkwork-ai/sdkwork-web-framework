@@ -9,6 +9,7 @@ pub mod client_context_guard;
 pub mod client_kind;
 pub mod constants;
 pub mod context_injection;
+pub mod deploy_app;
 pub mod cors_policy;
 pub mod cors_wildcard;
 pub mod error;

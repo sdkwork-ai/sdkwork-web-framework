@@ -1,6 +1,7 @@
 //! Production JWT verification hooks — business supplies crypto; framework maps claims.
 
 use crate::error::WebFrameworkError;
+use serde_json::Value;
 use crate::jwt_claims::validate_jwt_token_type_claim;
 use crate::parsers::{
     optional_claim, parse_auth_level, parse_claims, parse_deployment_mode, parse_environment,
@@ -126,20 +127,30 @@ pub(crate) mod codec {
     }
 
     pub fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
+        if input.is_empty() || input.len() % 4 == 1
+            || !input.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')) {
+            return Err("invalid base64url syntax".to_owned());
+        }
+        let padding = input.bytes().rev().take_while(|b| *b == b'=').count();
+        if padding > 2 {
+            return Err("invalid base64url padding".to_owned());
+        }
+        let unpadded = &input[..input.len() - padding];
+        if input != format!("{unpadded}{}", "=".repeat(padding)) {
+            return Err("invalid base64url padding".to_owned());
+        }
+        let mut tail_bits = 0u8;
         let mut output = Vec::with_capacity(input.len() * 3 / 4);
         let mut buffer: u32 = 0;
         let mut bits: u8 = 0;
 
-        for byte in input.bytes() {
-            if byte == b'=' {
-                break;
-            }
+        for byte in unpadded.bytes() {
             let value = match byte {
                 b'A'..=b'Z' => byte - b'A',
                 b'a'..=b'z' => byte - b'a' + 26,
                 b'0'..=b'9' => byte - b'0' + 52,
-                b'-' | b'+' => 62,
-                b'_' | b'/' => 63,
+                b'-' => 62,
+                b'_' => 63,
                 _ => return Err(format!("invalid base64url character `{byte}`")),
             };
             buffer = (buffer << 6) | u32::from(value);
@@ -148,6 +159,17 @@ pub(crate) mod codec {
                 bits -= 8;
                 output.push((buffer >> bits) as u8);
             }
+        }
+        let valid_tail = if padding == 0 {
+            tail_bits <= 4 && (tail_bits == 0 || output.last().is_some_and(|last| last & ((1 << tail_bits) - 1) == 0))
+        } else {
+            (unpadded.len() + padding) % 4 == 0
+                && ((tail_bits == 4 && padding == 1 && output.last().is_some_and(|last| last & 0x0f == 0))
+                 || (tail_bits == 2 && padding == 2 && output.last().is_some_and(|last| last & 0x03 == 0)))
+        };
+        if tail_bits > 4 || !valid_tail
+        {
+            return Err("non-canonical base64url encoding".to_owned());
         }
         Ok(output)
     }
@@ -170,6 +192,28 @@ pub trait JwtVerifier: Send + Sync + Clone {
         &self,
         jwt: &str,
     ) -> Result<BTreeMap<String, String>, WebFrameworkError>;
+}
+
+/// Reads the canonical payload as unverified observations, never as an authentication proof.
+pub fn decode_jwt_observations(jwt: &str) -> Result<BTreeMap<String, Value>, WebFrameworkError> {
+    let (header, payload, signature) = codec::split_jwt_compact(jwt)?;
+    if header.is_empty() || payload.is_empty() || signature.is_empty() {
+        return Err(WebFrameworkError::invalid_credentials("JWT compact serialization is incomplete"));
+    }
+    let _ = codec::decode_base64url_json(&header)
+        .map_err(|_| WebFrameworkError::invalid_credentials("malformed JWT header"))?;
+    let payload_bytes = codec::decode_base64url(&payload)
+        .map_err(|_| WebFrameworkError::invalid_credentials("malformed JWT payload"))?;
+    let payload_json = std::str::from_utf8(&payload_bytes)
+        .map_err(|_| WebFrameworkError::invalid_credentials("malformed JWT payload"))?;
+    let mut deserializer = serde_json::Deserializer::from_str(payload_json);
+    let claims = serde::Deserialize::deserialize(&mut deserializer)
+        .map_err(|_| WebFrameworkError::invalid_credentials("malformed or duplicate JWT claims"))?;
+    deserializer.end()
+        .map_err(|_| WebFrameworkError::invalid_credentials("trailing JWT payload data"))?;
+    if !matches!(claims, Value::Object(_)) { return Err(WebFrameworkError::invalid_credentials("JWT payload must be an object")); }
+    let object = claims.as_object().ok_or_else(|| WebFrameworkError::invalid_credentials("JWT payload must be an object"))?;
+    Ok(object.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
 }
 
 /// Production auth/access parsers that require signature verification.

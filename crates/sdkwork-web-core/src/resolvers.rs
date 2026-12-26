@@ -224,6 +224,9 @@ where
         raw_auth_token: &str,
         raw_access_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+        if !raw_auth_token.contains('.') || !raw_access_token.contains('.') {
+            return Err(WebFrameworkError::invalid_credentials("Dual-token resolution requires compact JWTs on both channels"));
+        }
         let auth = self
             .auth_token_parser
             .parse_auth_token(raw_auth_token)
@@ -248,6 +251,9 @@ where
             auth.session_id.as_deref(),
             access.session_id.as_deref(),
         )?;
+        if auth.session_id.is_none() {
+            return Err(WebFrameworkError::invalid_credentials("A dual-token pair requires a session_id on both tokens"));
+        }
         require_optional_match(
             "app_id",
             auth.app_id.as_deref(),

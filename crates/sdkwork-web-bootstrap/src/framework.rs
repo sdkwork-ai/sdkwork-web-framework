@@ -33,6 +33,8 @@ where
     profile: WebRequestContextProfile,
     security_policy: SecurityPolicy,
     call_chain: Option<WebCallInterceptorChain<R>>,
+    operation_admission: Option<Arc<dyn sdkwork_web_core::DeployAppPolicy>>,
+    trusted_issuers: Vec<String>,
     domain_injectors: Vec<Arc<dyn DomainContextInjector>>,
     authorization: Option<Arc<dyn AuthorizationPolicy>>,
     tenant_isolation: Option<Arc<dyn TenantIsolationPolicy>>,
@@ -188,6 +190,8 @@ where
             profile: WebRequestContextProfile::default(),
             security_policy: SecurityPolicy::default(),
             call_chain: None,
+            operation_admission: None,
+            trusted_issuers: Vec::new(),
             domain_injectors: Vec::new(),
             authorization: None,
             tenant_isolation: None,
@@ -281,6 +285,31 @@ where
 
     pub fn call_chain(mut self, call_chain: WebCallInterceptorChain<R>) -> Self {
         self.call_chain = Some(call_chain);
+        self
+    }
+
+    /// Installs an optional deploy-application lifecycle policy after the
+    /// framework's authentication stage. The resolver supplies identity only;
+    /// this policy supplies the cache and the destination availability verdict.
+    pub fn operation_admission(
+        mut self,
+        admission: Arc<dyn sdkwork_web_core::DeployAppPolicy>,
+        trusted_issuers: Vec<String>,
+    ) -> Self {
+        self = self.operation_validator(admission, trusted_issuers);
+        self
+    }
+
+    /// The resolver wrapper proves a signed pair before policy authorization.
+    /// This adapter implements the optional credential SPI when a host provides
+    /// it, while a no-op validator keeps legacy deployments component-compatible.
+    pub fn operation_validator(
+        mut self,
+        admission: Arc<dyn sdkwork_web_core::DeployAppPolicy>,
+        trusted_issuers: Vec<String>,
+    ) -> Self {
+        self.operation_admission = Some(admission);
+        self.trusted_issuers = trusted_issuers;
         self
     }
 
@@ -487,6 +516,9 @@ where
             .with_metrics(metrics.clone());
         if let Some(chain) = self.call_chain {
             layer = layer.with_call_chain(chain);
+        }
+        if let Some(admission) = self.operation_admission {
+            layer = layer.with_operation_admission(admission, self.trusted_issuers);
         }
         for injector in self.domain_injectors {
             layer = layer.with_domain_injector(injector);
