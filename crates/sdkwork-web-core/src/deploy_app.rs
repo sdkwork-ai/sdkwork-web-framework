@@ -737,7 +737,10 @@ where
             && !state.cors_preflight
             && matches!(
                 state.api_surface,
-                WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::OpenApi
+                WebApiSurface::AppApi
+                    | WebApiSurface::BackendApi
+                    | WebApiSurface::GatewayApi
+                    | WebApiSurface::OpenApi
             )
         {
             if matches!(
@@ -748,6 +751,16 @@ where
                         | sdkwork_web_contract::RouteAuth::RefreshToken
                 )
             ) {
+                return Ok(());
+            }
+            let application_surface = matches!(
+                state.api_surface,
+                WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::GatewayApi
+            );
+            // Machine open-api credentials (API key / OAuth) and internal
+            // ingress are not application sessions. Only a dual-token branch
+            // selected on such a route is enforced below.
+            if !application_surface && state.auth_mode != WebAuthMode::DualToken {
                 return Ok(());
             }
             if state.route_auth == Some(sdkwork_web_contract::RouteAuth::DualTokenOrAnonymous)
@@ -1732,8 +1745,19 @@ mod tests {
     struct AdmissionResolver;
     #[async_trait]
     impl WebRequestContextResolver for AdmissionResolver {
-        async fn resolve_api_key(&self, _: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
-            Err(WebFrameworkError::invalid_credentials("not a key route"))
+        async fn resolve_api_key(&self, raw: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            if raw != "sk-fixture" {
+                return Err(WebFrameworkError::invalid_credentials("not a key route"));
+            }
+            Ok(mark_verified(
+                WebRequestPrincipal::builder()
+                    .tenant_id("100001")
+                    .app_id("4150")
+                    .user_id("system")
+                    .subject_type(crate::request_context::WebSubjectType::ApiKey)
+                    .build(),
+                WebCredentialVerification::Machine,
+            ))
         }
         async fn resolve_access_token(
             &self,
@@ -1775,6 +1799,19 @@ mod tests {
                     .session_id(Some("sid".into()))
                     .build(),
                 WebCredentialVerification::AppJwt,
+            ))
+        }
+    }
+
+    #[async_trait]
+    impl DeployAppPolicy for AdmissionResolver {
+        async fn check(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<DeployApplication, DeployAppError> {
+            Err(DeployAppError::Unavailable(
+                "open-api machine routes must not query deploy admission".into(),
             ))
         }
     }
@@ -1822,6 +1859,13 @@ mod tests {
                 "fixture",
                 "optional.read",
                 RouteAuth::DualTokenOrAnonymous,
+            ),
+            HttpRoute::new(
+                HttpMethod::Get,
+                "/open/v3/api/fixture",
+                "fixture",
+                "fixture.read",
+                RouteAuth::ApiKey,
             ),
         ])
     }
@@ -1887,6 +1931,36 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{method} {uri} must stay public: {error:?}"));
             assert_eq!(state.auth_mode, WebAuthMode::Public, "{method} {uri}");
             assert!(state.principal.is_none(), "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_api_machine_routes_skip_deploy_admission() {
+        let status = Arc::new(std::sync::Mutex::new(Err("must not be queried".to_owned())));
+        let runtime = admission_runtime();
+        for (chain, label) in [
+            (admission_chain(&status), "web-bootstrap gate"),
+            (
+                with_deploy_app_admission(
+                    crate::api_chain::WebCallInterceptorChain::standard(),
+                    WebDeployAppPolicy::new(AdmissionResolver, vec!["sdkwork-iam-local".into()]),
+                ),
+                "legacy interceptor",
+            ),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method("GET")
+                .uri("/open/v3/api/fixture")
+                .header("x-api-key", "sk-fixture")
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let mut state = crate::api_chain::WebCallState::from_request(&request);
+            chain
+                .before(&mut state, &mut request, &runtime)
+                .await
+                .unwrap_or_else(|error| panic!("{label} must admit open-api API keys: {error:?}"));
+            assert_eq!(state.auth_mode, WebAuthMode::ApiKey, "{label}");
+            assert!(state.principal.is_some(), "{label}");
         }
     }
 
