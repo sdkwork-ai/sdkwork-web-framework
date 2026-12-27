@@ -891,13 +891,12 @@ async fn external_wire_route_preserves_vendor_error_body_through_response_identi
         "Chat",
         "anthropicCreateMessage",
     )];
-    let sdkwork_runtime =
-        WebCallRuntime::new(DefaultOpenApiWebRequestContextResolver::default())
-            .with_profile(WebRequestContextProfile {
-                open_api_prefixes: vec!["/anthropic/v1".to_owned()],
-                ..Default::default()
-            })
-            .with_route_manifest(HttpRouteManifest::new(SDKWORK_ROUTES));
+    let sdkwork_runtime = WebCallRuntime::new(DefaultOpenApiWebRequestContextResolver::default())
+        .with_profile(WebRequestContextProfile {
+            open_api_prefixes: vec!["/anthropic/v1".to_owned()],
+            ..Default::default()
+        })
+        .with_route_manifest(HttpRouteManifest::new(SDKWORK_ROUTES));
     let mut request = Request::builder()
         .method("POST")
         .uri("/anthropic/v1/messages")

@@ -772,11 +772,8 @@ where
                     // schema. A ProblemDetail a framework/host layer produced is
                     // still enriched with correlation fields; non-ProblemDetail
                     // vendor errors are passed through byte for byte.
-                    crate::problem::enrich_problem_response(
-                        state.problem_correlation(),
-                        response,
-                    )
-                    .await
+                    crate::problem::enrich_problem_response(state.problem_correlation(), response)
+                        .await
                 } else {
                     crate::problem::normalize_problem_response(
                         state.problem_correlation(),
@@ -1284,8 +1281,7 @@ where
 {
     state.route_auth == Some(RouteAuth::Compatibility)
         || runtime.profile.is_external_protocol_path(&state.path)
-        || matched_route(state, runtime)
-            .is_some_and(|route| route.external_wire_protocol.is_some())
+        || matched_route(state, runtime).is_some_and(|route| route.external_wire_protocol.is_some())
 }
 
 fn matched_route<R>(state: &WebCallState, runtime: &WebCallRuntime<R>) -> Option<HttpRoute>
