@@ -473,6 +473,10 @@ where
         self.inner.jwt_production_claim_policy()
     }
 
+    fn uses_verified_signatures(&self) -> bool {
+        self.inner.uses_verified_signatures()
+    }
+
     fn uses_default_api_key_lookup(&self) -> bool {
         self.inner.uses_default_api_key_lookup()
     }
@@ -713,5 +717,57 @@ mod tests {
         let error = validate_dual_token_header_budget(7882, 7879, 28)
             .expect_err("observed pre-fix pair must be rejected");
         assert!(error.message.contains("overflows"), "{}", error.message);
+    }
+
+    #[derive(Clone)]
+    struct VerifiedStubResolver;
+
+    #[async_trait]
+    impl crate::resolvers::WebRequestContextResolver for VerifiedStubResolver {
+        fn resolver_production_profile(&self) -> crate::resolvers::ResolverProductionProfile {
+            crate::resolvers::ResolverProductionProfile::TenantBoundSaaS
+        }
+
+        fn uses_verified_signatures(&self) -> bool {
+            true
+        }
+
+        async fn resolve_api_key(
+            &self,
+            _raw_api_key: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            Ok(principal())
+        }
+
+        async fn resolve_dual_token(
+            &self,
+            _raw_auth_token: &str,
+            _raw_access_token: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            Ok(principal())
+        }
+
+        async fn resolve_access_token(
+            &self,
+            _raw_access_token: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            Ok(principal())
+        }
+    }
+
+    #[test]
+    fn scope_resolver_forwards_signature_verification_capability() {
+        let source = Arc::new(FixedSource { scope: None });
+        let resolver = ServerResolvedScopeResolver::new(
+            VerifiedStubResolver,
+            AuthorizationScopeProvider::server_resolved(source).into(),
+            WebApiSurface::AppApi,
+        );
+
+        assert_eq!(
+            crate::resolvers::ResolverProductionProfile::TenantBoundSaaS,
+            resolver.resolver_production_profile(),
+        );
+        assert!(resolver.uses_verified_signatures());
     }
 }
