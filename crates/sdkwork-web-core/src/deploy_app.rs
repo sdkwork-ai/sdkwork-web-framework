@@ -1745,7 +1745,10 @@ mod tests {
     struct AdmissionResolver;
     #[async_trait]
     impl WebRequestContextResolver for AdmissionResolver {
-        async fn resolve_api_key(&self, raw: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
+        async fn resolve_api_key(
+            &self,
+            raw: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
             if raw != "sk-fixture" {
                 return Err(WebFrameworkError::invalid_credentials("not a key route"));
             }
@@ -1805,11 +1808,7 @@ mod tests {
 
     #[async_trait]
     impl DeployAppPolicy for AdmissionResolver {
-        async fn check(
-            &self,
-            _: &str,
-            _: &str,
-        ) -> Result<DeployApplication, DeployAppError> {
+        async fn check(&self, _: &str, _: &str) -> Result<DeployApplication, DeployAppError> {
             Err(DeployAppError::Unavailable(
                 "open-api machine routes must not query deploy admission".into(),
             ))
