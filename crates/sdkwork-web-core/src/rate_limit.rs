@@ -111,6 +111,7 @@ mod tests {
             client_ip: None,
             forbid_credential_headers: false,
             before_failure: None,
+            verified_credential_digest: None,
         }
     }
 

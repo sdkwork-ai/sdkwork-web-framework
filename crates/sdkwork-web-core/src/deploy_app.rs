@@ -600,20 +600,66 @@ where
         _: &mut axum::extract::Request,
         runtime: &crate::api_chain::WebCallRuntime<R>,
     ) -> Result<(), WebFrameworkError> {
-        let protected_application = !state.public_path
-            && !state.cors_preflight
-            && matches!(
-                state.api_surface,
-                WebApiSurface::AppApi | WebApiSurface::BackendApi
-            );
-        if state.cors_preflight || state.principal.is_none() {
-            return if protected_application {
-                Err(WebFrameworkError::invalid_credentials(
-                    "Deploy admission requires an authenticated dual-token pair",
-                ))
-            } else {
-                Ok(())
-            };
+        if state.cors_preflight || state.public_path {
+            return Ok(());
+        }
+        // Public, bootstrap-body, and refresh-token profiles carry no
+        // deploy-app credential of their own; their declared auth pipeline
+        // already governs admission.
+        if matches!(
+            state.route_auth,
+            Some(
+                sdkwork_web_contract::RouteAuth::Public
+                    | sdkwork_web_contract::RouteAuth::BootstrapBody
+                    | sdkwork_web_contract::RouteAuth::RefreshToken
+            )
+        ) {
+            return Ok(());
+        }
+        let application_surface = matches!(
+            state.api_surface,
+            WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::GatewayApi
+        );
+        // Non-application surfaces (machine open-api keys/OAuth, internal
+        // ingress) are not application sessions. A dual-token branch selected
+        // on such a route is still enforced below.
+        if !application_surface && state.auth_mode != WebAuthMode::DualToken {
+            return Ok(());
+        }
+        // Optional-credential routes accept anonymous callers; only an
+        // actually authenticated optional request carries an app session to
+        // admit.
+        if state.route_auth == Some(sdkwork_web_contract::RouteAuth::DualTokenOrAnonymous)
+            && state.principal.is_none()
+        {
+            return Ok(());
+        }
+        // Pre-session credential-entry routes carry only their bootstrap
+        // Access-Token; they never present an auth_token. Validate that single
+        // token's deploy app binding and the application lifecycle.
+        if state.route_auth == Some(sdkwork_web_contract::RouteAuth::CredentialEntryBootstrap)
+            || state.auth_mode == WebAuthMode::CredentialEntryBootstrap
+        {
+            if state.auth_mode != WebAuthMode::CredentialEntryBootstrap {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "Credential-entry admission requires a bootstrap credential context",
+                ));
+            }
+            let principal = state
+                .principal
+                .as_ref()
+                .ok_or_else(|| missing("principal"))?;
+            self.policy
+                .verify_bootstrap_access(&state.credentials, principal)?;
+            return self
+                .policy
+                .authorize_checked(principal, runtime.route_manifest.as_ref())
+                .await;
+        }
+        if state.principal.is_none() {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy admission requires an authenticated dual-token pair",
+            ));
         }
         if runtime.credential_verifier.verifier_capability().is_none()
             && self
@@ -694,6 +740,40 @@ where
                 WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::OpenApi
             )
         {
+            if matches!(
+                state.route_auth,
+                Some(
+                    sdkwork_web_contract::RouteAuth::Public
+                        | sdkwork_web_contract::RouteAuth::BootstrapBody
+                        | sdkwork_web_contract::RouteAuth::RefreshToken
+                )
+            ) {
+                return Ok(());
+            }
+            if state.route_auth == Some(sdkwork_web_contract::RouteAuth::DualTokenOrAnonymous)
+                && state.principal.is_none()
+            {
+                return Ok(());
+            }
+            if state.route_auth == Some(sdkwork_web_contract::RouteAuth::CredentialEntryBootstrap)
+                || state.auth_mode == WebAuthMode::CredentialEntryBootstrap
+            {
+                if state.auth_mode != WebAuthMode::CredentialEntryBootstrap {
+                    return Err(WebFrameworkError::invalid_credentials(
+                        "Credential-entry admission requires a bootstrap credential context",
+                    ));
+                }
+                let checked = state
+                    .principal
+                    .as_ref()
+                    .ok_or_else(|| missing("principal"))?;
+                self.policy
+                    .verify_bootstrap_access(&state.credentials, checked)?;
+                return self
+                    .policy
+                    .authorize_checked(checked, runtime.route_manifest.as_ref())
+                    .await;
+            }
             if state.credentials_present() && state.route_auth.is_none() {
                 return Err(WebFrameworkError::invalid_credentials(
                     "Credential mode is not declared for this operation",
@@ -962,6 +1042,165 @@ impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
         let auth_app = check(raw_auth, "auth", None)?;
         check(raw_access, "access", auth_app.as_deref())?;
         Ok(())
+    }
+
+    /// Validate the single Access-Token credential of a
+    /// `credential-entry-bootstrap` route. Such a route never presents an
+    /// `auth_token`; its resolver has already authenticated the bootstrap
+    /// access credential (public application token or session access token).
+    /// Verify the token's deploy app anchor matches the resolved principal and
+    /// audience, then let the caller check lifecycle state.
+    pub(crate) fn verify_bootstrap_access(
+        &self,
+        credentials: &crate::api_chain::WebCallCredentials,
+        principal: &WebRequestPrincipal,
+    ) -> Result<(), WebFrameworkError> {
+        let raw_access = credentials
+            .access_token
+            .as_deref()
+            .ok_or_else(|| missing("access_token"))?;
+        if credentials.auth_token.is_some()
+            || credentials.api_key.is_some()
+            || credentials.ingress_token.is_some()
+            || credentials.agent_token.is_some()
+            || credentials.oauth_bearer.is_some()
+        {
+            return Err(missing("unmixed credentials"));
+        }
+        let claims =
+            crate::decode_jwt_observations(raw_access).map_err(|_| missing("access JWT"))?;
+        let get = |key: &str| {
+            claims
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty() && *value == value.trim())
+        };
+        let app = get("app_id").ok_or_else(|| {
+            WebFrameworkError::invalid_credentials("Deploy credential is missing app_id")
+                .with_reason("deploy-app-anchor-missing")
+        })?;
+        if get("token_type") != Some("access") {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Token type is incorrect for its credential channel",
+            )
+            .with_reason("deploy-app-token-type-mismatch"));
+        }
+        let version_ok = matches!(
+            claims.get("token_version"),
+            Some(Value::Number(value)) if value.as_i64() == Some(1)
+        );
+        if !version_ok {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential has an invalid token_version",
+            )
+            .with_reason("deploy-app-token-version-invalid"));
+        }
+        let public_application = get("token_class") == Some("application");
+        if !public_application
+            && claims
+                .get("iss")
+                .and_then(Value::as_str)
+                .is_none_or(|issuer| !self.trusted_issuers.iter().any(|allowed| allowed == issuer))
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential issuer is not allowed",
+            )
+            .with_reason("deploy-app-issuer-mismatch"));
+        }
+        let audience = match get("aud") {
+            Some(audience) => Some(audience),
+            // The public application access-token parser defaults an omitted
+            // audience to app_id; mirror that leniency only for that class.
+            None if public_application => None,
+            None => {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "Deploy credential audience is missing",
+                )
+                .with_reason("deploy-app-audience-missing"))
+            }
+        };
+        if audience.is_some_and(|audience| audience != app) || app != principal.app_id() {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential app anchor conflicts with the verified principal",
+            )
+            .with_reason("deploy-app-audience-mismatch"));
+        }
+        for key in ["tenant_id", "app_id"] {
+            let claim = get(key).ok_or_else(|| {
+                WebFrameworkError::invalid_credentials(format!(
+                    "Deploy credential is missing {key}"
+                ))
+            })?;
+            if claim != principal_value(principal, key) {
+                return Err(WebFrameworkError::invalid_credentials(format!(
+                    "access token {key} conflicts with the verified principal"
+                ))
+                .with_reason("deploy-app-claim-mismatch"));
+            }
+        }
+        if let Some(claim) = get("login_scope") {
+            if claim != principal_value(principal, "login_scope") {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "access token login_scope conflicts with the verified principal",
+                )
+                .with_reason("deploy-app-claim-mismatch"));
+            }
+        } else if !public_application {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential is missing login_scope",
+            )
+            .with_reason("deploy-app-claim-mismatch"));
+        }
+        match claims.get("organization_id") {
+            None | Some(Value::Null) if principal.organization_scope() == "0" => {}
+            Some(Value::String(claim)) if claim == &principal.organization_scope() => {}
+            _ => {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "access token organization_id conflicts with the verified principal",
+                )
+                .with_reason("deploy-app-claim-mismatch"))
+            }
+        }
+        if let Some(session) = get("session_id") {
+            if principal.session_id() != Some(session) {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "access token session_id conflicts with the verified principal",
+                )
+                .with_reason("deploy-app-claim-mismatch"));
+            }
+        } else if !public_application {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential is missing session_id",
+            )
+            .with_reason("deploy-app-claim-mismatch"));
+        }
+        if !public_application {
+            let user = get("user_id").ok_or_else(|| {
+                WebFrameworkError::invalid_credentials("Deploy credential is missing user_id")
+            })?;
+            if user != principal.user_id() {
+                return Err(WebFrameworkError::invalid_credentials(
+                    "access token user_id conflicts with the verified principal",
+                )
+                .with_reason("deploy-app-claim-mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve and validate the deploy application lifecycle for an already
+    /// verified principal.
+    pub(crate) async fn authorize_checked(
+        &self,
+        principal: &WebRequestPrincipal,
+        routes: Option<&crate::route_manifest::HttpRouteManifest>,
+    ) -> Result<(), WebFrameworkError> {
+        let app = self
+            .policy
+            .check_request(principal, routes)
+            .await
+            .map_err(availability_error)?;
+        validate_application(principal, app, &self.policy)
     }
 }
 
@@ -1428,28 +1667,48 @@ mod tests {
     #[tokio::test]
     async fn pair_checker_refuses_revoked_pairs_and_matches_final_state_to_identity() {
         let (auth, access) = issuer_pair("4150");
-        assert!(resolve_verified_pair(&StubResolver, None, &auth, &access)
-            .await
-            .is_err());
+        let credentials = crate::api_chain::WebCallCredentials {
+            auth_token: Some(auth.clone()),
+            access_token: Some(access.clone()),
+            api_key: None,
+            ingress_token: None,
+            oauth_bearer: None,
+            agent_token: None,
+        };
         let resolver = ValidatingDeployResolver::new(StubResolver);
-        let (_, wrong) = issuer_pair("4151");
-        assert!(resolve_verified_pair(
+        let principal = resolver.resolve_dual_token(&auth, &access).await.unwrap();
+        assert!(check_dual_pair(
             &resolver,
-            Some(&Reject as &dyn DeployAppCredentialValidator),
-            &auth,
-            &access
+            &credentials,
+            principal.clone(),
+            Some(&Reject as &dyn DeployAppCredentialValidator)
         )
         .await
         .is_err());
-        let checked = resolver.resolve_dual_token(&auth, &access).await.unwrap();
+        assert!(
+            check_dual_pair(&resolver, &credentials, principal.clone(), None)
+                .await
+                .is_ok()
+        );
+        let (wrong_auth, wrong_access) = issuer_pair("4151");
+        let wrong_credentials = crate::api_chain::WebCallCredentials {
+            auth_token: Some(wrong_auth),
+            access_token: Some(wrong_access),
+            ..credentials
+        };
+        assert!(
+            check_dual_pair(&resolver, &wrong_credentials, principal.clone(), None)
+                .await
+                .is_err()
+        );
         for (id, tenant_id, app_status) in [
-            ("4151", checked.tenant_id(), "ACTIVE"),
+            ("4151", principal.tenant_id(), "ACTIVE"),
             ("4150", "other", "ACTIVE"),
-            ("4150", checked.tenant_id(), "PAUSED"),
-            ("4150", checked.tenant_id(), "DRAFT"),
+            ("4150", principal.tenant_id(), "PAUSED"),
+            ("4150", principal.tenant_id(), "DRAFT"),
         ] {
             assert!(validate_application_strict(
-                &checked,
+                &principal,
                 DeployApplication {
                     id: id.into(),
                     tenant_id: tenant_id.into(),
@@ -1459,22 +1718,242 @@ mod tests {
             .is_err());
         }
         assert!(validate_application_strict(
-            &checked,
+            &principal,
             DeployApplication {
                 id: "4150".into(),
-                tenant_id: checked.tenant_id().into(),
+                tenant_id: principal.tenant_id().into(),
                 app_status: "ACTIVE".into()
             }
         )
         .is_ok());
-        assert!(resolve_verified_pair(
-            &resolver,
-            Some(&Reject as &dyn DeployAppCredentialValidator),
-            &auth,
-            &wrong
+    }
+
+    #[derive(Clone)]
+    struct AdmissionResolver;
+    #[async_trait]
+    impl WebRequestContextResolver for AdmissionResolver {
+        async fn resolve_api_key(&self, _: &str) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            Err(WebFrameworkError::invalid_credentials("not a key route"))
+        }
+        async fn resolve_access_token(
+            &self,
+            raw: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            let claims = crate::decode_jwt_observations(raw)
+                .map_err(|_| WebFrameworkError::invalid_credentials("bad access JWT"))?;
+            let get = |key: &str| claims.get(key).and_then(Value::as_str).unwrap_or("");
+            let public_application = get("token_class") == "application";
+            let login_scope = match get("login_scope") {
+                "ORGANIZATION" => crate::request_context::WebLoginScope::Organization,
+                _ => crate::request_context::WebLoginScope::Tenant,
+            };
+            // A shared public application token projects the service subject.
+            let user_id = if public_application && get("user_id") == "0" {
+                "system"
+            } else {
+                get("user_id")
+            };
+            Ok(WebRequestPrincipal::builder()
+                .tenant_id(get("tenant_id"))
+                .organization_id(Some(get("organization_id").to_owned()))
+                .login_scope(login_scope)
+                .app_id(get("app_id"))
+                .user_id(user_id)
+                .session_id(Some(get("session_id").to_owned()))
+                .build())
+        }
+        async fn resolve_dual_token(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<WebRequestPrincipal, WebFrameworkError> {
+            Ok(mark_verified(
+                WebRequestPrincipal::builder()
+                    .tenant_id("100001")
+                    .app_id("4150")
+                    .user_id("42")
+                    .session_id(Some("sid".into()))
+                    .build(),
+                WebCredentialVerification::AppJwt,
+            ))
+        }
+    }
+
+    #[derive(Clone)]
+    struct StatusPolicy(Arc<std::sync::Mutex<Result<&'static str, String>>>);
+    #[async_trait]
+    impl DeployAppPolicy for StatusPolicy {
+        async fn check(
+            &self,
+            tenant_id: &str,
+            app_id: &str,
+        ) -> Result<DeployApplication, DeployAppError> {
+            match self.0.lock().expect("policy lock").clone() {
+                Ok(status) if tenant_id == "100001" && app_id == "4150" => Ok(DeployApplication {
+                    id: app_id.to_owned(),
+                    tenant_id: tenant_id.to_owned(),
+                    app_status: status.to_owned(),
+                }),
+                Ok(_) => Err(DeployAppError::NotFound),
+                Err(message) => Err(DeployAppError::Unavailable(message)),
+            }
+        }
+    }
+
+    fn admission_manifest() -> crate::route_manifest::HttpRouteManifest {
+        use sdkwork_web_contract::{HttpMethod, HttpRoute, RouteAuth};
+        crate::route_manifest::HttpRouteManifest::new(&[
+            HttpRoute::credential_entry_bootstrap(
+                HttpMethod::Post,
+                "/app/v3/api/auth/sessions",
+                "auth",
+                "sessions.create",
+            ),
+            HttpRoute::new(
+                HttpMethod::Post,
+                "/app/v3/api/auth/sessions/current/logout",
+                "auth",
+                "sessions.current.logout",
+                RouteAuth::Public,
+            ),
+            HttpRoute::new(
+                HttpMethod::Get,
+                "/app/v3/api/optional-fixture",
+                "fixture",
+                "optional.read",
+                RouteAuth::DualTokenOrAnonymous,
+            ),
+        ])
+    }
+
+    fn admission_chain(
+        status: &Arc<std::sync::Mutex<Result<&'static str, String>>>,
+    ) -> crate::api_chain::WebCallInterceptorChain<AdmissionResolver> {
+        with_deploy_app_admission_for(
+            crate::api_chain::WebCallInterceptorChain::standard(),
+            WebDeployAppPolicy::new(
+                StatusPolicy(Arc::clone(status)),
+                vec!["sdkwork-iam-local".into()],
+            ),
+            AdmissionResolver,
         )
-        .await
-        .is_err());
+    }
+
+    fn admission_runtime() -> crate::api_chain::WebCallRuntime<AdmissionResolver> {
+        crate::api_chain::WebCallRuntime::new(AdmissionResolver)
+            .with_profile(crate::request_context::WebRequestContextProfile {
+                public_path_prefixes: vec![],
+                ..Default::default()
+            })
+            .with_route_manifest(admission_manifest())
+            .with_authorization_policy(Arc::new(crate::AllowAllAuthorizationPolicy))
+            .with_security_policy(crate::security::SecurityPolicy::default())
+    }
+
+    fn bootstrap_access_token() -> String {
+        encode_unsigned_test_jwt(json!({
+            "token_type":"access",
+            "token_class":"application",
+            "token_version":1,
+            "tenant_id":"100001",
+            "organization_id":"0",
+            "user_id":"0",
+            "session_id":"bootstrap-session",
+            "app_id":"4150",
+            "aud":"4150",
+            "login_scope":"TENANT",
+            "iss":"sdkwork-iam-public"
+        }))
+    }
+
+    #[tokio::test]
+    async fn public_and_anonymous_routes_skip_deploy_app_admission() {
+        let status = Arc::new(std::sync::Mutex::new(Err("must not be queried".to_owned())));
+        let chain = admission_chain(&status);
+        let runtime = admission_runtime();
+        for (method, uri) in [
+            ("POST", "/app/v3/api/auth/sessions/current/logout"),
+            ("GET", "/app/v3/api/optional-fixture"),
+        ] {
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let mut state = crate::api_chain::WebCallState::from_request(&request);
+            chain
+                .before(&mut state, &mut request, &runtime)
+                .await
+                .unwrap_or_else(|error| panic!("{method} {uri} must stay public: {error:?}"));
+            assert_eq!(state.auth_mode, WebAuthMode::Public, "{method} {uri}");
+            assert!(state.principal.is_none(), "{method} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_entry_bootstrap_uses_only_access_token_and_enforces_status() {
+        let status = Arc::new(std::sync::Mutex::new(Ok("ACTIVE")));
+        let chain = admission_chain(&status);
+        let runtime = admission_runtime();
+        let run = || {
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/app/v3/api/auth/sessions")
+                .header("access-token", bootstrap_access_token())
+                .body(axum::body::Body::empty())
+                .expect("request");
+            let mut state = crate::api_chain::WebCallState::from_request(&request);
+            let runtime = runtime.clone();
+            let chain = chain.clone();
+            async move {
+                chain.before(&mut state, &mut request, &runtime).await?;
+                assert_eq!(state.auth_mode, WebAuthMode::CredentialEntryBootstrap);
+                Ok::<(), WebFrameworkError>(())
+            }
+        };
+        run()
+            .await
+            .expect("active bootstrap credential is admitted");
+        *status.lock().expect("policy lock") = Ok("PAUSED");
+        let rejected = run()
+            .await
+            .expect_err("paused bootstrap credential is rejected");
+        assert_eq!(
+            rejected.kind,
+            crate::error::WebFrameworkErrorKind::Forbidden
+        );
+        assert_eq!(rejected.reason.as_deref(), Some("deploy-app-inactive"));
+        *status.lock().expect("policy lock") = Err("status store offline".into());
+        let unavailable = run().await.expect_err("unavailable status fails closed");
+        assert_eq!(
+            unavailable.kind,
+            crate::error::WebFrameworkErrorKind::DependencyUnavailable
+        );
+        assert_eq!(
+            unavailable.reason.as_deref(),
+            Some("deploy-app-status-unavailable")
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_entry_bootstrap_requires_access_token_not_auth_token() {
+        let status = Arc::new(std::sync::Mutex::new(Ok("ACTIVE")));
+        let chain = admission_chain(&status);
+        let runtime = admission_runtime();
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/app/v3/api/auth/sessions")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let mut state = crate::api_chain::WebCallState::from_request(&request);
+        let error = chain
+            .before(&mut state, &mut request, &runtime)
+            .await
+            .expect_err("bootstrap access token is required");
+        assert_eq!(
+            error.kind,
+            crate::error::WebFrameworkErrorKind::MissingCredentials
+        );
     }
 }
 /// Independently composed admission capability. Authentication remains bound
