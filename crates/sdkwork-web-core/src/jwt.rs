@@ -1,7 +1,6 @@
 //! Production JWT verification hooks — business supplies crypto; framework maps claims.
 
 use crate::error::WebFrameworkError;
-use serde_json::Value;
 use crate::jwt_claims::validate_jwt_token_type_claim;
 use crate::parsers::{
     optional_claim, parse_auth_level, parse_claims, parse_deployment_mode, parse_environment,
@@ -11,6 +10,7 @@ use crate::parsers::{
 use crate::token_version::{validate_token_version_claims, TokenVersionPolicy};
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+use serde_json::Value;
 use sha2::Sha256;
 use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
@@ -127,8 +127,12 @@ pub(crate) mod codec {
     }
 
     pub fn decode_base64url(input: &str) -> Result<Vec<u8>, String> {
-        if input.is_empty() || input.len() % 4 == 1
-            || !input.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=')) {
+        if input.is_empty()
+            || input.len() % 4 == 1
+            || !input
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        {
             return Err("invalid base64url syntax".to_owned());
         }
         let padding = input.bytes().rev().take_while(|b| *b == b'=').count();
@@ -161,14 +165,21 @@ pub(crate) mod codec {
             }
         }
         let valid_tail = if padding == 0 {
-            tail_bits <= 4 && (tail_bits == 0 || output.last().is_some_and(|last| last & ((1 << tail_bits) - 1) == 0))
+            tail_bits <= 4
+                && (tail_bits == 0
+                    || output
+                        .last()
+                        .is_some_and(|last| last & ((1 << tail_bits) - 1) == 0))
         } else {
             (unpadded.len() + padding) % 4 == 0
-                && ((tail_bits == 4 && padding == 1 && output.last().is_some_and(|last| last & 0x0f == 0))
-                 || (tail_bits == 2 && padding == 2 && output.last().is_some_and(|last| last & 0x03 == 0)))
+                && ((tail_bits == 4
+                    && padding == 1
+                    && output.last().is_some_and(|last| last & 0x0f == 0))
+                    || (tail_bits == 2
+                        && padding == 2
+                        && output.last().is_some_and(|last| last & 0x03 == 0)))
         };
-        if tail_bits > 4 || !valid_tail
-        {
+        if tail_bits > 4 || !valid_tail {
             return Err("non-canonical base64url encoding".to_owned());
         }
         Ok(output)
@@ -205,7 +216,9 @@ pub(crate) fn is_compact_jwt(value: &str) -> bool {
 /// Reads the canonical payload as unverified observations, never as an authentication proof.
 pub fn decode_jwt_observations(jwt: &str) -> Result<BTreeMap<String, Value>, WebFrameworkError> {
     if !is_compact_jwt(jwt) {
-        return Err(WebFrameworkError::invalid_credentials("JWT compact serialization is incomplete"));
+        return Err(WebFrameworkError::invalid_credentials(
+            "JWT compact serialization is incomplete",
+        ));
     }
     let (header, payload, _signature) = codec::split_jwt_compact(jwt)?;
     let _ = codec::decode_base64url_json(&header)
@@ -283,10 +296,16 @@ pub fn decode_jwt_observations(jwt: &str) -> Result<BTreeMap<String, Value>, Web
     };
     let claims = parse_value(&mut deserializer)
         .map_err(|_| WebFrameworkError::invalid_credentials("malformed or duplicate JWT claims"))?;
-    deserializer.end()
+    deserializer
+        .end()
         .map_err(|_| WebFrameworkError::invalid_credentials("trailing JWT payload data"))?;
-    let object = claims.as_object().ok_or_else(|| WebFrameworkError::invalid_credentials("JWT payload must be an object"))?;
-    Ok(object.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+    let object = claims
+        .as_object()
+        .ok_or_else(|| WebFrameworkError::invalid_credentials("JWT payload must be an object"))?;
+    Ok(object
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect())
 }
 
 /// Production auth/access parsers that require signature verification.
@@ -561,25 +580,53 @@ mod tests {
             format!("{header}++.{payload}.{sig}"),
             format!("{header}.{payload}.c2ln="),
             format!("{header}.e30=.{sig}"),
-            "e30.eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9.c2ln".replace("eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9", "eyJhcHBfaWQiOiJhIiwiYXBwX2lkIjoiYiJ9"),
+            "e30.eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9.c2ln".replace(
+                "eyJhcHBfaWQiOiJhIiwidGVuYW50X2lkIjoiYiJ9",
+                "eyJhcHBfaWQiOiJhIiwiYXBwX2lkIjoiYiJ9",
+            ),
             format!("{header}.{payload}=.{sig}"),
         ] {
-            assert!(decode_jwt_observations(&malformed).is_err(), "noncanonical token accepted: {malformed}");
-            assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&malformed).is_err());
+            assert!(
+                decode_jwt_observations(&malformed).is_err(),
+                "noncanonical token accepted: {malformed}"
+            );
+            assert!(PayloadOnlyJwtVerifier
+                .verify_and_decode_claims(&malformed)
+                .is_err());
         }
         // Only payload trailing bits must be zero; changing unused bits keeps the same JSON but changes bytes.
         let symbol = payload.chars().last().expect("payload character");
-        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".iter().position(|ch| *ch == symbol as u8).expect("base64url");
+        let value = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            .iter()
+            .position(|ch| *ch == symbol as u8)
+            .expect("base64url");
         if value % 16 != 0 {
-            let last = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[value - value % 16] as char;
+            let last = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                [value - value % 16] as char;
             let mutated = format!("{header}.{}{last}.{sig}", &payload[..payload.len() - 1]);
-            assert_eq!(codec::decode_base64url_json(&payload).ok(), codec::decode_base64url_json(&mutated[header.len()+1..header.len()+payload.len()]).ok());
+            assert_eq!(
+                codec::decode_base64url_json(&payload).ok(),
+                codec::decode_base64url_json(
+                    &mutated[header.len() + 1..header.len() + payload.len()]
+                )
+                .ok()
+            );
             assert!(decode_jwt_observations(&mutated).is_err());
-            assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&mutated).is_err());
+            assert!(PayloadOnlyJwtVerifier
+                .verify_and_decode_claims(&mutated)
+                .is_err());
         }
         let duplicate = format!("{header}.eyJhcHBfaWQiOiIxIiwiYXBwX2lkIjoiMiJ9.{sig}");
-        assert_eq!(codec::decode_base64url_json("eyJhcHBfaWQiOiIxIiwiYXBwX2lkIjoiMiJ9").expect("baseline parser").get("app_id").and_then(|v| v.as_str()), Some("2"));
+        assert_eq!(
+            codec::decode_base64url_json("eyJhcHBfaWQiOiIxIiwiYXBwX2lkIjoiMiJ9")
+                .expect("baseline parser")
+                .get("app_id")
+                .and_then(|v| v.as_str()),
+            Some("2")
+        );
         assert!(decode_jwt_observations(&duplicate).is_err());
-        assert!(PayloadOnlyJwtVerifier.verify_and_decode_claims(&duplicate).is_err());
+        assert!(PayloadOnlyJwtVerifier
+            .verify_and_decode_claims(&duplicate)
+            .is_err());
     }
 }

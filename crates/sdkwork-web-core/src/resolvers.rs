@@ -37,7 +37,11 @@ pub struct CompatibilityCredential {
 /// only after resolving both signatures against authoritative owner data.
 #[async_trait]
 pub trait DeployVerificationCapability: Send + Sync {
-    async fn resolve_authenticated_pair(&self, auth: &str, access: &str) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError>;
+    async fn resolve_authenticated_pair(
+        &self,
+        auth: &str,
+        access: &str,
+    ) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError>;
 }
 
 pub struct ResolverVerificationCapability {
@@ -45,15 +49,23 @@ pub struct ResolverVerificationCapability {
 }
 impl ResolverVerificationCapability {
     pub fn new<R: WebRequestContextResolver>(resolver: R) -> Self {
-        Self { resolver: Arc::new(WebRequestDeployVerifier(resolver)) }
+        Self {
+            resolver: Arc::new(WebRequestDeployVerifier(resolver)),
+        }
     }
     #[must_use]
     #[must_use]
-    pub fn into_capability(self) -> Arc<dyn DeployVerificationCapability> { Arc::new(self) }
+    pub fn into_capability(self) -> Arc<dyn DeployVerificationCapability> {
+        Arc::new(self)
+    }
 }
 #[async_trait]
 impl DeployVerificationCapability for ResolverVerificationCapability {
-    async fn resolve_authenticated_pair(&self, auth: &str, access: &str) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError> {
+    async fn resolve_authenticated_pair(
+        &self,
+        auth: &str,
+        access: &str,
+    ) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError> {
         self.resolver.resolve_authenticated_pair(auth, access).await
     }
 }
@@ -63,7 +75,11 @@ impl DeployVerificationCapability for ResolverVerificationCapability {
 pub struct WebRequestDeployVerifier<R>(pub R);
 #[async_trait]
 impl<R: WebRequestContextResolver> DeployVerificationCapability for WebRequestDeployVerifier<R> {
-    async fn resolve_authenticated_pair(&self, auth: &str, access: &str) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError> {
+    async fn resolve_authenticated_pair(
+        &self,
+        auth: &str,
+        access: &str,
+    ) -> Result<crate::request_context::WebRequestPrincipal, crate::error::WebFrameworkError> {
         self.0.resolve_dual_token(auth, access).await
     }
 }
@@ -188,7 +204,9 @@ impl<R: WebRequestContextResolver> WebRequestContextResolver for std::sync::Arc<
         raw_auth_token: &str,
         raw_access_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        (**self).resolve_dual_token(raw_auth_token, raw_access_token).await
+        (**self)
+            .resolve_dual_token(raw_auth_token, raw_access_token)
+            .await
     }
     async fn resolve_access_token(
         &self,
@@ -213,7 +231,9 @@ impl<R: WebRequestContextResolver> WebRequestContextResolver for std::sync::Arc<
         external_protocol_id: &str,
         credentials: &[CompatibilityCredential],
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        (**self).resolve_compatibility(external_protocol_id, credentials).await
+        (**self)
+            .resolve_compatibility(external_protocol_id, credentials)
+            .await
     }
 }
 
@@ -273,7 +293,12 @@ impl<AuthParser, AccessParser, KeyParser, KeyLookup>
         api_key_parser: KeyParser,
         api_key_lookup: KeyLookup,
     ) -> Self {
-        Self { auth_token_parser, access_token_parser, api_key_parser, api_key_lookup }
+        Self {
+            auth_token_parser,
+            access_token_parser,
+            api_key_parser,
+            api_key_lookup,
+        }
     }
 }
 
@@ -287,9 +312,12 @@ where
     KeyLookup: ApiKeyLookupService,
 {
     fn uses_verified_signatures(&self) -> bool {
-        let hmac_auth = std::any::TypeId::of::<VerifyingAuthTokenParser<crate::jwt::HmacSha256JwtVerifier>>();
-        let hmac_access = std::any::TypeId::of::<VerifyingAccessTokenParser<crate::jwt::HmacSha256JwtVerifier>>();
-        std::any::TypeId::of::<AuthParser>() != hmac_auth && std::any::TypeId::of::<AccessParser>() != hmac_access
+        let hmac_auth =
+            std::any::TypeId::of::<VerifyingAuthTokenParser<crate::jwt::HmacSha256JwtVerifier>>();
+        let hmac_access =
+            std::any::TypeId::of::<VerifyingAccessTokenParser<crate::jwt::HmacSha256JwtVerifier>>();
+        std::any::TypeId::of::<AuthParser>() != hmac_auth
+            && std::any::TypeId::of::<AccessParser>() != hmac_access
     }
     fn uses_default_api_key_lookup(&self) -> bool {
         std::any::TypeId::of::<KeyLookup>() == std::any::TypeId::of::<DefaultApiKeyLookupService>()
@@ -303,7 +331,9 @@ where
         let record = self.api_key_lookup.lookup_api_key(&credential).await?;
         let principal = WebRequestPrincipal::builder()
             .tenant_id(record.tenant_id)
-            .organization_id(Some(normalize_record_organization_id(record.organization_id)))
+            .organization_id(Some(normalize_record_organization_id(
+                record.organization_id,
+            )))
             .user_id(record.user_id)
             .app_id(record.app_id)
             .environment(record.environment)
@@ -327,19 +357,36 @@ where
                 "Dual-token resolution requires compact JWTs on both channels",
             ));
         }
-        if std::any::TypeId::of::<AuthParser>() == std::any::TypeId::of::<VerifyingAuthTokenParser<crate::jwt::HmacSha256JwtVerifier>>()
-            || std::any::TypeId::of::<AccessParser>() == std::any::TypeId::of::<VerifyingAccessTokenParser<crate::jwt::HmacSha256JwtVerifier>>() {
-            return Err(WebFrameworkError::invalid_credentials("Shared development HMAC keys are not valid deploy verification"));
+        if std::any::TypeId::of::<AuthParser>()
+            == std::any::TypeId::of::<VerifyingAuthTokenParser<crate::jwt::HmacSha256JwtVerifier>>()
+            || std::any::TypeId::of::<AccessParser>()
+                == std::any::TypeId::of::<
+                    VerifyingAccessTokenParser<crate::jwt::HmacSha256JwtVerifier>,
+                >()
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Shared development HMAC keys are not valid deploy verification",
+            ));
         }
-        let auth = self.auth_token_parser.parse_auth_token(raw_auth_token).await?;
-        let access = self.access_token_parser.parse_access_token(raw_access_token).await?;
+        let auth = self
+            .auth_token_parser
+            .parse_auth_token(raw_auth_token)
+            .await?;
+        let access = self
+            .access_token_parser
+            .parse_access_token(raw_access_token)
+            .await?;
 
         require_optional_match(
             "tenant_id",
             auth.tenant_id.as_deref(),
             Some(access.tenant_id.as_str()),
         )?;
-        require_optional_match("user_id", Some(auth.user_id.as_str()), access.user_id.as_deref())?;
+        require_optional_match(
+            "user_id",
+            Some(auth.user_id.as_str()),
+            access.user_id.as_deref(),
+        )?;
         require_optional_match(
             "session_id",
             auth.session_id.as_deref(),
@@ -350,7 +397,11 @@ where
                 "A dual-token pair requires a session_id on both tokens",
             ));
         }
-        require_optional_match("app_id", auth.app_id.as_deref(), Some(access.app_id.as_str()))?;
+        require_optional_match(
+            "app_id",
+            auth.app_id.as_deref(),
+            Some(access.app_id.as_str()),
+        )?;
         require_optional_match(
             "subject_type",
             auth.subject_type.as_deref(),
@@ -381,7 +432,10 @@ where
                 "auth token and access token login_scope contexts do not match",
             ));
         }
-        if auth.metadata.get("exp").is_some_and(|value| !value.parse::<i64>().is_ok_and(|v| v > 0))
+        if auth
+            .metadata
+            .get("exp")
+            .is_some_and(|value| !value.parse::<i64>().is_ok_and(|v| v > 0))
             || access
                 .metadata
                 .get("exp")
@@ -392,7 +446,10 @@ where
             ));
         }
 
-        let tenant_id = auth.tenant_id.clone().unwrap_or_else(|| access.tenant_id.clone());
+        let tenant_id = auth
+            .tenant_id
+            .clone()
+            .unwrap_or_else(|| access.tenant_id.clone());
 
         let principal = WebRequestPrincipal::builder()
             .tenant_id(tenant_id)
@@ -415,7 +472,10 @@ where
                 access.permission_scope
             })
             .subject_type(parse_subject_type(
-                access.subject_type.as_deref().or(auth.subject_type.as_deref()),
+                access
+                    .subject_type
+                    .as_deref()
+                    .or(auth.subject_type.as_deref()),
             ))
             .verification_marker(Some(WebCredentialVerification::AppJwt))
             .build();
@@ -429,14 +489,24 @@ where
                 expected_audiences: Vec::new(),
             }
         });
-        crate::deploy_app::check_dual_pair_now(self, &policy, raw_auth_token, raw_access_token, principal, None)
+        crate::deploy_app::check_dual_pair_now(
+            self,
+            &policy,
+            raw_auth_token,
+            raw_access_token,
+            principal,
+            None,
+        )
     }
 
     async fn resolve_access_token(
         &self,
         raw_access_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        let access = self.access_token_parser.parse_access_token(raw_access_token).await?;
+        let access = self
+            .access_token_parser
+            .parse_access_token(raw_access_token)
+            .await?;
         Ok(principal_from_access_token_claims(access))
     }
 
@@ -540,7 +610,10 @@ where
         raw_auth_token: &str,
         raw_access_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        let principal = self.inner.resolve_dual_token(raw_auth_token, raw_access_token).await?;
+        let principal = self
+            .inner
+            .resolve_dual_token(raw_auth_token, raw_access_token)
+            .await?;
         crate::deploy_app::check_dual_pair(
             self,
             &crate::api_chain::WebCallCredentials {
@@ -568,11 +641,19 @@ where
         &self,
         raw_bearer_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        let credential = self.oauth_bearer_parser.parse_oauth_bearer(raw_bearer_token).await?;
-        let record = self.oauth_token_lookup.lookup_oauth_token(&credential).await?;
+        let credential = self
+            .oauth_bearer_parser
+            .parse_oauth_bearer(raw_bearer_token)
+            .await?;
+        let record = self
+            .oauth_token_lookup
+            .lookup_oauth_token(&credential)
+            .await?;
         Ok(WebRequestPrincipal::builder()
             .tenant_id(record.tenant_id)
-            .organization_id(Some(normalize_record_organization_id(record.organization_id)))
+            .organization_id(Some(normalize_record_organization_id(
+                record.organization_id,
+            )))
             .user_id(record.user_id)
             .app_id(record.app_id)
             .environment(record.environment)
@@ -639,7 +720,10 @@ impl ApiKeyLookupService for DefaultApiKeyLookupService {
                 credential.metadata.get("environment").map(String::as_str),
             ),
             deployment_mode: parse_deployment_mode(
-                credential.metadata.get("deployment_mode").map(String::as_str),
+                credential
+                    .metadata
+                    .get("deployment_mode")
+                    .map(String::as_str),
             ),
             // IAM_SPEC §5.2/§5.6: parsing is not an authorization decision. The
             // claim is captured so the migration fallback can see it; the
@@ -692,7 +776,10 @@ impl OAuthTokenLookupService for DefaultOAuthTokenLookupService {
                 credential.metadata.get("environment").map(String::as_str),
             ),
             deployment_mode: parse_deployment_mode(
-                credential.metadata.get("deployment_mode").map(String::as_str),
+                credential
+                    .metadata
+                    .get("deployment_mode")
+                    .map(String::as_str),
             ),
             // IAM_SPEC §5.2/§5.6: parsing is not an authorization decision.
             // NOTE: `credential.scopes` is the OAuth protocol scope (RFC 6749
@@ -835,7 +922,9 @@ where
         raw_auth_token: &str,
         raw_access_token: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        self.inner.resolve_dual_token(raw_auth_token, raw_access_token).await
+        self.inner
+            .resolve_dual_token(raw_auth_token, raw_access_token)
+            .await
     }
 
     async fn resolve_access_token(
@@ -857,7 +946,9 @@ where
         external_protocol_id: &str,
         credentials: &[CompatibilityCredential],
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        self.inner.resolve_compatibility(external_protocol_id, credentials).await
+        self.inner
+            .resolve_compatibility(external_protocol_id, credentials)
+            .await
     }
 }
 
@@ -1023,7 +1114,9 @@ fn principal_from_access_token_claims(access: AccessTokenClaims) -> WebRequestPr
     WebRequestPrincipal::builder()
         .tenant_id(access.tenant_id)
         .login_scope(access.login_scope)
-        .organization_id(Some(normalize_organization_scope(access.organization_id.as_deref())))
+        .organization_id(Some(normalize_organization_scope(
+            access.organization_id.as_deref(),
+        )))
         .user_id(access.user_id.unwrap_or_default())
         .session_id(access.session_id)
         .app_id(access.app_id)
@@ -1038,18 +1131,26 @@ fn principal_from_access_token_claims(access: AccessTokenClaims) -> WebRequestPr
 
 fn api_key_record_metadata(credential: &ApiKeyCredential) -> BTreeMap<String, String> {
     let mut metadata = credential.metadata.clone();
-    metadata.entry("source".to_owned()).or_insert_with(|| credential.source.clone());
+    metadata
+        .entry("source".to_owned())
+        .or_insert_with(|| credential.source.clone());
     if let Some(key_prefix) = &credential.key_prefix {
-        metadata.entry("key_prefix".to_owned()).or_insert_with(|| key_prefix.clone());
+        metadata
+            .entry("key_prefix".to_owned())
+            .or_insert_with(|| key_prefix.clone());
     }
     metadata
 }
 
 fn oauth_record_metadata(credential: &OAuthBearerCredential) -> BTreeMap<String, String> {
     let mut metadata = credential.metadata.clone();
-    metadata.entry("source".to_owned()).or_insert_with(|| credential.source.clone());
+    metadata
+        .entry("source".to_owned())
+        .or_insert_with(|| credential.source.clone());
     if let Some(client_id) = &credential.client_id {
-        metadata.entry("client_id".to_owned()).or_insert_with(|| client_id.clone());
+        metadata
+            .entry("client_id".to_owned())
+            .or_insert_with(|| client_id.clone());
     }
     metadata
 }
@@ -1115,8 +1216,10 @@ mod lookup_service_tests {
             source: "header".to_owned(),
             metadata: Default::default(),
         };
-        let error =
-            lookup.lookup_api_key(&credential).await.expect_err("disabled lookup must reject");
+        let error = lookup
+            .lookup_api_key(&credential)
+            .await
+            .expect_err("disabled lookup must reject");
         assert_eq!(WebFrameworkErrorKind::InvalidCredentials, error.kind);
     }
 }

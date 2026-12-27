@@ -593,21 +593,29 @@ impl WebRequestContext {
     }
 
     pub fn organization_id(&self) -> Option<&str> {
-        self.principal.as_ref().and_then(WebRequestPrincipal::organization_id)
+        self.principal
+            .as_ref()
+            .and_then(WebRequestPrincipal::organization_id)
     }
 
     pub fn login_scope(&self) -> Option<WebLoginScope> {
-        self.principal.as_ref().map(WebRequestPrincipal::login_scope)
+        self.principal
+            .as_ref()
+            .map(WebRequestPrincipal::login_scope)
     }
 
     /// Resolved organization scope for the authenticated principal
     /// (`"0"` when tenant-level). `None` only when there is no principal.
     pub fn organization_scope(&self) -> Option<String> {
-        self.principal.as_ref().map(WebRequestPrincipal::organization_scope)
+        self.principal
+            .as_ref()
+            .map(WebRequestPrincipal::organization_scope)
     }
 
     pub fn is_tenant_level(&self) -> bool {
-        self.principal.as_ref().is_some_and(WebRequestPrincipal::is_tenant_level)
+        self.principal
+            .as_ref()
+            .is_some_and(WebRequestPrincipal::is_tenant_level)
     }
 
     pub fn app_id(&self) -> Option<&str> {
@@ -657,9 +665,13 @@ impl WebRequestContext {
         )
         .with_routing(
             Some(self.transport.method.as_str()),
-            self.operation.as_ref().map(|operation| operation.route_template.as_str()),
+            self.operation
+                .as_ref()
+                .map(|operation| operation.route_template.as_str()),
             Some(self.transport.path.as_str()),
-            self.operation.as_ref().map(|operation| operation.operation_id.as_str()),
+            self.operation
+                .as_ref()
+                .map(|operation| operation.operation_id.as_str()),
         )
     }
 
@@ -669,13 +681,17 @@ impl WebRequestContext {
 
     /// Server-owned correlation id for success envelopes and Problem+json.
     pub fn resolved_trace_id(&self) -> String {
-        self.problem_correlation().resolved_trace_id().unwrap_or_else(|| self.request_id.0.clone())
+        self.problem_correlation()
+            .resolved_trace_id()
+            .unwrap_or_else(|| self.request_id.0.clone())
     }
 }
 
 /// Returns true when any granted code authorizes `required` (wildcard-aware).
 pub fn permission_scope_matches_any(granted_codes: &[String], required: &str) -> bool {
-    granted_codes.iter().any(|granted| permission_code_matches(granted, required))
+    granted_codes
+        .iter()
+        .any(|granted| permission_code_matches(granted, required))
 }
 
 /// Returns true when a single granted permission code authorizes `required`.

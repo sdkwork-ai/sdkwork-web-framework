@@ -206,7 +206,18 @@ where
     ) -> WebCallRuntime<R2> {
         WebCallRuntime {
             resolver: f(self.resolver),
-            credential_validator: if self.credential_validator.as_ref().is_none_or(|v| !v.available()) { self.credential_verifier.verifier_capability().map(|c| Arc::new(crate::deploy_app::VerificationValidator(c)) as Arc<dyn crate::deploy_app::DeployAppCredentialValidator>) } else { self.credential_validator },
+            credential_validator: if self
+                .credential_validator
+                .as_ref()
+                .is_none_or(|v| !v.available())
+            {
+                self.credential_verifier.verifier_capability().map(|c| {
+                    Arc::new(crate::deploy_app::VerificationValidator(c))
+                        as Arc<dyn crate::deploy_app::DeployAppCredentialValidator>
+                })
+            } else {
+                self.credential_validator
+            },
             credential_verifier: self.credential_verifier,
             auth_require_verified_pair: self.auth_require_verified_pair,
             profile: self.profile,
@@ -358,7 +369,10 @@ where
     }
 
     pub fn effective_cors<'a>(&'a self, state: &'a WebCallState) -> &'a CorsPolicy {
-        state.resolved_cors.as_ref().unwrap_or(&self.security_policy.cors)
+        state
+            .resolved_cors
+            .as_ref()
+            .unwrap_or(&self.security_policy.cors)
     }
 
     pub fn effective_max_content_length(&self, state: &WebCallState) -> Option<u64> {
@@ -370,7 +384,10 @@ where
     }
 
     pub fn rate_limit_globally_enabled(&self, state: &WebCallState) -> bool {
-        if state.tenant_runtime_profile.as_ref().and_then(|profile| profile.rate_limit_enabled)
+        if state
+            .tenant_runtime_profile
+            .as_ref()
+            .and_then(|profile| profile.rate_limit_enabled)
             == Some(false)
         {
             return false;
@@ -396,17 +413,25 @@ where
         verifier: Arc<dyn crate::deploy_app::DeployCredentialVerifier>,
     ) -> Self {
         self.credential_verifier = verifier;
-        self.credential_validator = self.credential_verifier.verifier_capability().map(|c| Arc::new(crate::deploy_app::VerificationValidator(c)) as Arc<dyn crate::deploy_app::DeployAppCredentialValidator>);
+        self.credential_validator = self.credential_verifier.verifier_capability().map(|c| {
+            Arc::new(crate::deploy_app::VerificationValidator(c))
+                as Arc<dyn crate::deploy_app::DeployAppCredentialValidator>
+        });
         self.auth_require_verified_pair = true;
         self
     }
 
     /// Configure direct-chain credential binding for an explicitly composed
     /// validating resolver. A host-supplied proof interface is still required.
-    pub fn with_credential_validator(mut self, validator: Arc<dyn crate::deploy_app::DeployAppCredentialValidator>) -> Self {
+    pub fn with_credential_validator(
+        mut self,
+        validator: Arc<dyn crate::deploy_app::DeployAppCredentialValidator>,
+    ) -> Self {
         if !validator.available() {
             if let Some(capability) = self.credential_verifier.verifier_capability() {
-                self.credential_validator = Some(Arc::new(crate::deploy_app::VerificationValidator(capability)));
+                self.credential_validator = Some(Arc::new(
+                    crate::deploy_app::VerificationValidator(capability),
+                ));
                 return self;
             }
         }
@@ -489,7 +514,11 @@ where
 
     /// Binding-time forwarding of the host's verified credential channel.
     /// Only the lifecycle interceptor accepts this hook; other stages ignore it.
-    fn bind_credential_verifier(&mut self, _: Arc<dyn crate::deploy_app::DeployCredentialVerifier>) {}
+    fn bind_credential_verifier(
+        &mut self,
+        _: Arc<dyn crate::deploy_app::DeployCredentialVerifier>,
+    ) {
+    }
 }
 
 #[derive(Clone)]
@@ -506,7 +535,11 @@ impl WebCallState {
         let headers = request.headers();
         let access_token = access_token(headers);
         let bearer = bearer_token(headers);
-        let oauth_bearer = if access_token.is_some() { None } else { bearer.clone() };
+        let oauth_bearer = if access_token.is_some() {
+            None
+        } else {
+            bearer.clone()
+        };
         Self {
             request_id: None,
             api_surface: WebApiSurface::Unknown,
@@ -560,13 +593,17 @@ impl WebCallState {
     }
 
     pub fn request_id_value(&self) -> Option<&str> {
-        self.request_id.as_ref().map(|request_id| request_id.0.as_str())
+        self.request_id
+            .as_ref()
+            .map(|request_id| request_id.0.as_str())
     }
 
     pub fn problem_correlation(&self) -> crate::problem::ProblemCorrelation<'_> {
         crate::problem::ProblemCorrelation::new(
             self.request_id_value(),
-            self.traceparent.as_deref().and_then(crate::trace::trace_id_from_traceparent),
+            self.traceparent
+                .as_deref()
+                .and_then(crate::trace::trace_id_from_traceparent),
         )
         .with_routing(
             Some(self.method.as_str()),
@@ -581,14 +618,18 @@ impl WebCallState {
             .request_id
             .clone()
             .ok_or_else(|| WebFrameworkError::bad_request("request id interceptor has not run"))?;
-        let operation = self.operation_id.as_ref().zip(self.route_template.as_ref()).map(
-            |(operation_id, route_template)| crate::request_context::WebOperationBinding {
-                operation_id: operation_id.clone(),
-                route_template: route_template.clone(),
-                rate_limit_tier: self.rate_limit_tier,
-                idempotent: self.manifest_idempotent,
-            },
-        );
+        let operation = self
+            .operation_id
+            .as_ref()
+            .zip(self.route_template.as_ref())
+            .map(
+                |(operation_id, route_template)| crate::request_context::WebOperationBinding {
+                    operation_id: operation_id.clone(),
+                    route_template: route_template.clone(),
+                    rate_limit_tier: self.rate_limit_tier,
+                    idempotent: self.manifest_idempotent,
+                },
+            );
         Ok(WebRequestContext {
             request_id,
             api_surface: self.api_surface.clone(),
@@ -619,8 +660,10 @@ impl WebCallState {
     pub fn rate_limit_key(&self) -> String {
         use crate::hashing::hash_key_material;
         let path_hash = hash_key_material(&self.path);
-        let tier_suffix =
-            self.rate_limit_tier.map(|tier| format!(":tier:{tier:?}")).unwrap_or_default();
+        let tier_suffix = self
+            .rate_limit_tier
+            .map(|tier| format!(":tier:{tier:?}"))
+            .unwrap_or_default();
         if let Some(principal) = &self.principal {
             format!(
                 "tenant:{}:path:{}{tier_suffix}",
@@ -683,7 +726,10 @@ impl WebCallState {
     pub fn concurrent_admission_scope_key(&self) -> Option<String> {
         use crate::hashing::hash_key_material;
         if let Some(principal) = &self.principal {
-            return Some(format!("tenant:{}:concurrent", hash_key_material(principal.tenant_id())));
+            return Some(format!(
+                "tenant:{}:concurrent",
+                hash_key_material(principal.tenant_id())
+            ));
         }
         if self.public_path {
             return None;
@@ -715,7 +761,9 @@ where
     R: WebRequestContextResolver + Clone,
 {
     pub fn new() -> Self {
-        Self { interceptors: Vec::new() }
+        Self {
+            interceptors: Vec::new(),
+        }
     }
 
     pub fn standard() -> Self {
@@ -728,7 +776,9 @@ where
             .with_interceptor(StandardWebCallInterceptor::new(
                 StandardWebCallInterceptorKind::SurfaceClassification,
             ))
-            .with_interceptor(StandardWebCallInterceptor::new(StandardWebCallInterceptorKind::Cors))
+            .with_interceptor(StandardWebCallInterceptor::new(
+                StandardWebCallInterceptorKind::Cors,
+            ))
             .with_interceptor(StandardWebCallInterceptor::new(
                 StandardWebCallInterceptorKind::MethodGuard,
             ))
@@ -797,9 +847,14 @@ where
     /// Configure direct pipelines after explicit runtime and chain assembly.
     /// A host cannot pass a plain dynamic deploy policy as a cryptographic proof.
     /// Forward the credential channel to lifecycle interceptors already in the chain.
-    pub fn bind_credential_verifier(&mut self, verifier: Arc<dyn crate::deploy_app::DeployCredentialVerifier>) {
+    pub fn bind_credential_verifier(
+        &mut self,
+        verifier: Arc<dyn crate::deploy_app::DeployCredentialVerifier>,
+    ) {
         for interceptor in &mut self.interceptors {
-            Arc::get_mut(interceptor).unwrap_or_else(|| panic!("credential verifier is bound before sharing")).bind_credential_verifier(Arc::clone(&verifier));
+            Arc::get_mut(interceptor)
+                .unwrap_or_else(|| panic!("credential verifier is bound before sharing"))
+                .bind_credential_verifier(Arc::clone(&verifier));
         }
     }
     pub fn interceptor_count(&self) -> usize {
@@ -807,7 +862,10 @@ where
     }
 
     pub fn stage_order(&self) -> Vec<WebCallStage> {
-        self.interceptors.iter().map(|interceptor| interceptor.stage()).collect()
+        self.interceptors
+            .iter()
+            .map(|interceptor| interceptor.stage())
+            .collect()
     }
 
     pub async fn before(

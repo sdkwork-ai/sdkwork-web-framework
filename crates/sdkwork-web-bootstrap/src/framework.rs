@@ -335,7 +335,6 @@ where
         self
     }
 
-
     pub fn domain_injector(mut self, injector: Arc<dyn DomainContextInjector>) -> Self {
         self.domain_injectors.push(injector);
         self
@@ -464,7 +463,21 @@ where
         self
     }
 
-    pub fn build(self) -> WebFramework<R> {
+    pub fn build(mut self) -> WebFramework<R> {
+        // Every API host gets the process default deploy admission policy unless
+        // it explicitly installs its own policy. The default is supplied by
+        // the IAM-backed host bootstrap from the shared PostgreSQL owner state.
+        if self.operation_admission.is_none() {
+            if let Some(defaults) = sdkwork_web_core::process_deploy_admission_defaults() {
+                self.operation_admission = Some(defaults.policy.clone());
+                if self.deploy_verifier.is_none() {
+                    self.deploy_verifier = Some(defaults.credential_verifier.clone());
+                }
+                if self.trusted_issuers.is_empty() {
+                    self.trusted_issuers = defaults.trusted_issuers.clone();
+                }
+            }
+        }
         let require_verified_pair = self.operation_admission.is_some();
         // Applications that assemble the layer through the fluent builder
         // instead of `service_router` still get the deployment's stored CORS
@@ -475,7 +488,9 @@ where
         }
         #[cfg(feature = "admin-api")]
         let route_manifest = if self.route_manifest.is_none() && self.admin_api_pool.is_some() {
-            Some(HttpRouteManifest::new(sdkwork_routes_web_framework_backend_api::ROUTES))
+            Some(HttpRouteManifest::new(
+                sdkwork_routes_web_framework_backend_api::ROUTES,
+            ))
         } else {
             self.route_manifest
         };
@@ -533,7 +548,7 @@ where
             ))
         });
         let resolver = self.resolver;
-        let mut layer = WebFrameworkLayer::new(resolver.clone())
+        let mut layer = WebFrameworkLayer::new_bare(resolver.clone())
             .with_profile(self.profile)
             .with_security_policy(self.security_policy)
             .with_metrics(metrics.clone());
@@ -584,7 +599,9 @@ where
             layer = layer.with_open_api_scheme_detector(detector);
         }
         layer = layer.with_optional_features(self.optional_features);
-        let contract_fallback = route_manifest.as_ref().map(ContractFallbackConfig::from_manifest);
+        let contract_fallback = route_manifest
+            .as_ref()
+            .map(ContractFallbackConfig::from_manifest);
         if let Some(manifest) = route_manifest {
             layer = layer.with_route_manifest(manifest);
         }
@@ -599,7 +616,11 @@ where
         // startup validations above.
         let validator = self.credential_validator;
         let deploy_verifier = self.deploy_verifier;
-        let region_keys: Vec<&str> = self.region_code_env_keys.iter().map(String::as_str).collect();
+        let region_keys: Vec<&str> = self
+            .region_code_env_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
         let region_code =
             crate::env_config::region_code_from_env(&region_keys).unwrap_or_else(|message| {
                 panic!("WebFrameworkBuilder default region is invalid: {message}")
@@ -626,7 +647,9 @@ where
             skip_infra_metrics: self.skip_infra_metrics,
             request_timeout: self.request_timeout,
             shutdown_grace_period: self.shutdown_grace_period,
-            lifecycle: self.lifecycle.unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)),
+            lifecycle: self
+                .lifecycle
+                .unwrap_or_else(|| Arc::new(NoOpWebFrameworkLifecycle)),
             #[cfg(feature = "admin-api")]
             admin_api_pool: self.admin_api_pool,
             #[cfg(feature = "admin-api")]

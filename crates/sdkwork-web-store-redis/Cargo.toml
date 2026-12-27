@@ -16,7 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 async-trait.workspace = true
 getrandom.workspace = true
-redis = { version = "1", default-features = false, features = ["tokio-comp", "script"] }
+redis = { version = "1", default-features = false, features = ["tokio-comp", "script", "connection-manager"] }
 serde.workspace = true
 serde_json.workspace = true
 sdkwork-web-core.workspace = true

@@ -4,6 +4,7 @@
 mod admin_api;
 mod api_assembly;
 mod catalog_cache;
+pub mod deploy_app;
 mod env_config;
 mod error_log;
 mod fallback;
@@ -35,6 +36,12 @@ pub use api_assembly::{
 pub use catalog_cache::{
     describe_state as describe_catalog_state, CatalogCache, CatalogLoader, CatalogRefreshConfig,
     CatalogRefresher,
+};
+pub use deploy_app::{
+    build_deploy_app_admission, install_process_postgres_deploy_admission,
+    listen_for_deploy_app_changes, DeployAppAdmission, DeployAppAdmissionConfig,
+    PostgresDeployAppSource, DEPLOY_APP_CACHE_CAPACITY, DEPLOY_APP_CHANGE_CHANNEL,
+    DEPLOY_APP_REFRESH_INTERVAL_SECONDS,
 };
 pub use env_config::{
     application_cors_layer_from_env, application_security_policy_from_env,
@@ -72,7 +79,8 @@ pub use redis_readiness::RedisReadinessCheck;
 #[cfg(feature = "redis")]
 pub use redis_stores::{
     shared_concurrent_admission_store, shared_idempotency_store, shared_rate_limit_store,
-    RedisConcurrentAdmissionStore, RedisIdempotencyStore, RedisRateLimitStore,
+    RedisConcurrentAdmissionStore, RedisDeployAppRefreshBackend, RedisIdempotencyStore,
+    RedisRateLimitStore,
 };
 pub use router::{
     assemble_multi_surface_router, mount_infra_routes, service_router, ServiceRouterConfig,

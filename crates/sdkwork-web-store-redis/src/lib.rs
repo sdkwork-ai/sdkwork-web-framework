@@ -1,4 +1,8 @@
-//! Redis store adapters for rate limiting, idempotency, and concurrent admission (EP-09 / EP-11 / D9).
+//! Redis store adapters for rate limiting, idempotency, concurrent admission,
+//! and the framework deploy-application admission cache (EP-09 / EP-11 / D9).
+
+pub mod deploy_app_refresh;
+pub use deploy_app_refresh::RedisDeployAppRefreshBackend;
 
 use async_trait::async_trait;
 use redis::AsyncCommands;

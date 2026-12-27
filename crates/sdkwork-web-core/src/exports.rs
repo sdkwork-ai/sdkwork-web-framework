@@ -48,10 +48,16 @@ pub use crate::cors_policy::{
     CorsPolicyContext, DynamicCorsPolicySource, NoOpDynamicCorsPolicySource,
 };
 pub use crate::deploy_app::{
+    install_process_deploy_admission_defaults, process_deploy_admission_defaults,
     with_deploy_app_admission, with_deploy_app_admission_for, DeployAppCredentialValidator,
-    DeployAppError, DeployAppPolicy, DeployApplication, DeployCredentialVerifier, PayloadOnlyProofUnavailable,
-    DeployVerificationCapability, DeployVerifier, ResolverVerificationCapability,
-    LayeredDeployResolver, ValidatingDeployResolver, WebDeployAppPolicy,
+    DeployAppError, DeployAppPolicy, DeployApplication, DeployCredentialVerifier,
+    DeployVerificationCapability, DeployVerifier, LayeredDeployResolver,
+    PayloadOnlyProofUnavailable, ProcessDeployAppAdmissionDefaults, ResolverVerificationCapability,
+    ValidatingDeployResolver, WebDeployAppPolicy,
+};
+pub use crate::deploy_app_cache::{
+    validate_deploy_admission_snapshot, AdmissionSnapshot, DeployAppInvalidator,
+    DeployAppPolicyCache, DeployAppRefreshBackend, DeployAppSource, LeaseKey,
 };
 pub use crate::error::{
     AppRequestContextError, AppRequestContextErrorKind, WebFrameworkError, WebFrameworkErrorKind,
@@ -177,8 +183,8 @@ pub use crate::resolvers::{
     DisabledApiKeyLookupService, OAuthPrincipalRecord, OAuthTokenLookupService,
     OpenApiWebRequestParserResolver, ResolverProductionProfile,
     TenantBoundProductionWebRequestResolver, VerifyingOAuthBearerParser, WebRequestContextResolver,
-    WebRequestContextResolver as AppRequestContextResolver, WebRequestParserResolver,
-    WebRequestParserResolver as AppRequestParserResolver, WebRequestDeployVerifier,
+    WebRequestContextResolver as AppRequestContextResolver, WebRequestDeployVerifier,
+    WebRequestParserResolver, WebRequestParserResolver as AppRequestParserResolver,
 };
 pub use crate::route_manifest::{route_path_matches, HttpRouteManifest, RouteManifestMount};
 pub use crate::runtime_options::WebFrameworkOptionalFeatures;

@@ -595,16 +595,19 @@ impl HostedApiAssembly {
     /// Allows the host to bind additional process infrastructure such as a
     /// caching admission SPI without duplicating route assembly or auth policy.
     #[must_use]
-    pub fn with_framework_builder<R>(
-        self,
-        framework: WebFrameworkBuilder<R>,
-    ) -> Self
+    pub fn with_framework_builder<R>(self, framework: WebFrameworkBuilder<R>) -> Self
     where
         R: WebRequestContextResolver + Clone + Any,
     {
         let Self {
-            owners, router, route_manifest, openapi,
-            permission_catalog, domain_context_injectors, readiness_check, ..
+            owners,
+            router,
+            route_manifest,
+            openapi,
+            permission_catalog,
+            domain_context_injectors,
+            readiness_check,
+            ..
         } = self;
         let mut framework = framework
             .route_manifest(route_manifest.clone())
@@ -623,7 +626,11 @@ impl HostedApiAssembly {
             anonymous_router: Router::new(),
             owners,
             router: framework.mount_process_routes(mount_openapi_json(router, &document_mounts)),
-            route_manifest, openapi, permission_catalog, domain_context_injectors, readiness_check,
+            route_manifest,
+            openapi,
+            permission_catalog,
+            domain_context_injectors,
+            readiness_check,
         }
     }
 }
@@ -638,12 +645,16 @@ impl ComposedApiAssembly {
     {
         let public_documents = self.public_documents.clone();
         let mut hosted = HostedApiAssembly {
-            anonymous_router: Router::new(), owners: Vec::new(), router: Router::new(),
-            route_manifest: self.route_manifest.clone(), openapi: self.openapi.clone(),
+            anonymous_router: Router::new(),
+            owners: Vec::new(),
+            router: Router::new(),
+            route_manifest: self.route_manifest.clone(),
+            openapi: self.openapi.clone(),
             permission_catalog: self.permission_catalog.clone(),
             domain_context_injectors: self.domain_context_injectors.clone(),
             readiness_check: self.readiness_check.clone(),
-        }.with_framework_builder(framework);
+        }
+        .with_framework_builder(framework);
         // The common builder owns composed OpenAPI routing; this adapter only
         // carries the additional selected owner documents as public static files.
         if !public_documents.is_empty() {
@@ -775,7 +786,11 @@ impl ComposedApiAssembly {
     /// Merge fixed public resource routes only after the Web Framework owns
     /// context, CORS, error and request infrastructure. No operator fallback
     /// or authentication handler is applied to these routes.
-    pub fn with_anonymous_routes<R>(self, framework: WebFrameworkBuilder<R>, public: Router) -> HostedApiAssembly
+    pub fn with_anonymous_routes<R>(
+        self,
+        framework: WebFrameworkBuilder<R>,
+        public: Router,
+    ) -> HostedApiAssembly
     where
         R: WebRequestContextResolver + Clone + Any,
     {

@@ -20,7 +20,6 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-
 #[derive(Clone)]
 pub struct WebFrameworkLayer<R>
 where
@@ -35,10 +34,37 @@ where
     R: WebRequestContextResolver + Clone,
 {
     pub fn new(resolver: R) -> Self {
+        let mut layer = Self::new_bare(resolver);
+        // Every API host built through the low-level layer also receives the
+        // process deploy admission defaults installed by the IAM resolver
+        // bootstrap, so direct hosts enforce deploy application availability
+        // exactly like hosts built through WebFrameworkBuilder.
+        if let Some(defaults) = sdkwork_web_core::process_deploy_admission_defaults() {
+            layer.runtime = layer
+                .runtime
+                .with_credential_verifier(defaults.credential_verifier.clone());
+            let policy = sdkwork_web_core::WebDeployAppPolicy::new(
+                defaults.policy.clone(),
+                defaults.trusted_issuers.clone(),
+            );
+            let resolver = layer.runtime.resolver.clone();
+            layer
+                .call_chain
+                .bind_credential_verifier(layer.runtime.credential_verifier.clone());
+            layer.call_chain =
+                sdkwork_web_core::with_deploy_app_admission_for(layer.call_chain, policy, resolver);
+            layer.runtime = layer.runtime.require_verified_dual_token_pair();
+        }
+        layer
+    }
+
+    /// Construct the layer without process-wide deploy admission defaults.
+    /// Reserved for `WebFrameworkBuilder::build`, which applies explicit or
+    /// default admission exactly once.
+    pub fn new_bare(resolver: R) -> Self {
         Self {
             runtime: WebCallRuntime::new(resolver),
             call_chain: WebCallInterceptorChain::standard(),
-
         }
     }
 
@@ -125,7 +151,9 @@ where
         mut self,
         source: Arc<dyn sdkwork_web_core::DynamicTenantRuntimeProfileSource>,
     ) -> Self {
-        self.runtime = self.runtime.with_dynamic_tenant_runtime_profile_source(source);
+        self.runtime = self
+            .runtime
+            .with_dynamic_tenant_runtime_profile_source(source);
         self
     }
 
@@ -168,7 +196,8 @@ where
             Arc::new(sdkwork_web_core::LayeredDeployResolver::new(admission)),
             trusted_issuers,
         );
-        self.call_chain.bind_credential_verifier(self.runtime.credential_verifier.clone());
+        self.call_chain
+            .bind_credential_verifier(self.runtime.credential_verifier.clone());
         self.call_chain = sdkwork_web_core::with_deploy_app_admission_for(
             self.call_chain,
             policy,
@@ -226,7 +255,6 @@ where
         Self {
             runtime: runtime.map_resolver(Arc::unwrap_or_clone),
             call_chain: WebCallInterceptorChain::standard(),
-
         }
     }
 }
@@ -253,13 +281,21 @@ where
         .unwrap_or(16 * 1024 * 1024);
     router
         .layer(DefaultBodyLimit::max(max_body as usize))
-        .layer(from_fn_with_state(layer, web_request_context_middleware::<R>))
+        .layer(from_fn_with_state(
+            layer,
+            web_request_context_middleware::<R>,
+        ))
 }
 
 fn anonymous_context_from_request(request: &Request, request_id: &str) -> WebRequestContext {
-    let user_agent = request.headers().get("user-agent").and_then(|value| value.to_str().ok());
-    let explicit_client =
-        request.headers().get("x-sdkwork-client-kind").and_then(|value| value.to_str().ok());
+    let user_agent = request
+        .headers()
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok());
+    let explicit_client = request
+        .headers()
+        .get("x-sdkwork-client-kind")
+        .and_then(|value| value.to_str().ok());
     let trace = resolve_trace_context(request.headers(), request_id);
     WebRequestContext {
         request_id: ServerRequestId(request_id.to_owned()),
@@ -316,16 +352,21 @@ async fn server_request_identity_middleware(mut request: Request, next: Next) ->
     }
 
     let request_id = new_request_id();
-    request
-        .headers_mut()
-        .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&request_id).expect("valid request id"));
+    request.headers_mut().insert(
+        REQUEST_ID_HEADER,
+        HeaderValue::from_str(&request_id).expect("valid request id"),
+    );
     let context = anonymous_context_from_request(&request, &request_id);
     // Public/unauthenticated surfaces still get the caller's presented
     // credentials (an open-api bearer, for example) so a downstream SDK call can
     // forward them instead of substituting a process credential
     // (APP_SDK_INTEGRATION_SPEC §5.2.1).
     let credentials = CallerCredentials::from_header_lookup(|name| {
-        request.headers().get(name).and_then(|value| value.to_str().ok()).map(str::to_owned)
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
     });
     inject_web_request_context_with_credentials(
         &mut request,
@@ -335,15 +376,19 @@ async fn server_request_identity_middleware(mut request: Request, next: Next) ->
         &[],
     );
     let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(REQUEST_ID_HEADER, HeaderValue::from_str(&request_id).expect("valid request id"));
+    response.headers_mut().insert(
+        REQUEST_ID_HEADER,
+        HeaderValue::from_str(&request_id).expect("valid request id"),
+    );
     response
 }
 
 fn normalize_inbound_request_uri(request: &mut Request) {
     let uri = request.uri().clone();
-    let original = uri.path_and_query().map(|value| value.as_str()).unwrap_or("/");
+    let original = uri
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
     let normalized = sdkwork_web_core::collapse_inbound_http_path(original);
     if normalized == original {
         return;
@@ -389,7 +434,12 @@ struct IdempotencyReleaseGuard {
 
 impl IdempotencyReleaseGuard {
     fn new(store: Arc<dyn IdempotencyStore>, key: String, fingerprint: String) -> Self {
-        Self { store, key, fingerprint, released: Arc::new(AtomicBool::new(false)) }
+        Self {
+            store,
+            key,
+            fingerprint,
+            released: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn mark_released(&self) {
@@ -422,7 +472,11 @@ async fn finalize_response<R>(
 where
     R: WebRequestContextResolver + Clone,
 {
-    if let Err(error) = layer.call_chain.after(state, &mut response, &layer.runtime).await {
+    if let Err(error) = layer
+        .call_chain
+        .after(state, &mut response, &layer.runtime)
+        .await
+    {
         response = problem_response(&error, state.problem_correlation());
     }
     if let Some(metrics) = layer.runtime.metrics() {
@@ -480,13 +534,21 @@ where
         for injector in &layer.runtime.domain_injectors {
             injector.inject(&mut request, &context);
         }
-        let caller = request.extensions().get::<CallerCredentials>().cloned().unwrap_or_default();
+        let caller = request
+            .extensions()
+            .get::<CallerCredentials>()
+            .cloned()
+            .unwrap_or_default();
         return with_caller_credentials(caller, next.run(request)).await;
     }
     normalize_inbound_request_uri(&mut request);
     let request_started = std::time::Instant::now();
     let mut state = WebCallState::from_request(&request);
-    if let Err(error) = layer.call_chain.before(&mut state, &mut request, &layer.runtime).await {
+    if let Err(error) = layer
+        .call_chain
+        .before(&mut state, &mut request, &layer.runtime)
+        .await
+    {
         release_concurrent_admission(&layer.runtime, &state).await;
         release_idempotency_leader(&layer.runtime, &state).await;
         let response = problem_response(&error, state.problem_correlation());
@@ -504,7 +566,10 @@ where
     }
 
     if let Some(replay) = state.idempotency_replay.clone() {
-        let request_id = state.request_id_value().map(str::to_owned).unwrap_or_else(new_request_id);
+        let request_id = state
+            .request_id_value()
+            .map(str::to_owned)
+            .unwrap_or_else(new_request_id);
         let response = idempotency_replay_response(&replay, Some(&request_id))
             .unwrap_or_else(|error| problem_response(&error, state.problem_correlation()));
         return finalize_response(&layer, &state, response, request_started).await;

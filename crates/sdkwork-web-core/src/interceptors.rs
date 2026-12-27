@@ -172,9 +172,13 @@ where
                         SecurityPolicy::validate_route_auth_credentials(route, request.headers())?;
                     }
                 }
-                if !matches!(state.api_surface, WebApiSurface::Unknown | WebApiSurface::GatewayApi)
-                {
-                    runtime.security_policy.reject_client_identity_projection(request.headers())?;
+                if !matches!(
+                    state.api_surface,
+                    WebApiSurface::Unknown | WebApiSurface::GatewayApi
+                ) {
+                    runtime
+                        .security_policy
+                        .reject_client_identity_projection(request.headers())?;
                     // A declared vendor-compatibility prefix carries the upstream
                     // protocol's own parameter vocabulary, in which these names
                     // are payload rather than tenant selectors — see
@@ -193,20 +197,27 @@ where
                 if runtime.optional_features.dynamic_tenant_runtime_profile {
                     refresh_tenant_runtime_profile(state, runtime).await?;
                 }
-                let user_agent =
-                    request.headers().get("user-agent").and_then(|value| value.to_str().ok());
+                let user_agent = request
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|value| value.to_str().ok());
                 let explicit_client = request
                     .headers()
                     .get("x-sdkwork-client-kind")
                     .and_then(|value| value.to_str().ok());
-                state.client_kind =
-                    Some(crate::client_kind::infer_client_kind(user_agent, explicit_client));
+                state.client_kind = Some(crate::client_kind::infer_client_kind(
+                    user_agent,
+                    explicit_client,
+                ));
             }
             StandardWebCallInterceptorKind::Cors => {
                 // Open-api is a server-to-server / generated-SDK surface: calls
                 // carry no browser Origin and must never be CORS-checked
                 // (WEB_BACKEND_SPEC, open-api CORS exemption).
-                if matches!(state.api_surface, crate::request_context::WebApiSurface::OpenApi) {
+                if matches!(
+                    state.api_surface,
+                    crate::request_context::WebApiSurface::OpenApi
+                ) {
                     return Ok(());
                 }
                 // The layer's own source wins when the host opted in
@@ -276,7 +287,10 @@ where
                 // Open-api calls authenticate with API keys / bearer tokens, not
                 // cookies, and originate from non-browser clients; cross-site
                 // origin enforcement (CSRF guard) does not apply.
-                if matches!(state.api_surface, crate::request_context::WebApiSurface::OpenApi) {
+                if matches!(
+                    state.api_surface,
+                    crate::request_context::WebApiSurface::OpenApi
+                ) {
                     return Ok(());
                 }
                 let cors = runtime.effective_cors(state);
@@ -305,11 +319,16 @@ where
                     runtime.effective_max_content_length(state),
                 )?;
                 if runtime.optional_features.json_content_type_guard {
-                    runtime.security_policy.validate_json_content_type(request)?;
+                    runtime
+                        .security_policy
+                        .validate_json_content_type(request)?;
                 }
                 let json_inspect_limit = runtime
                     .effective_max_content_length(state)
-                    .or(runtime.security_policy.request_size_limit.max_content_length)
+                    .or(runtime
+                        .security_policy
+                        .request_size_limit
+                        .max_content_length)
                     .unwrap_or(16 * 1024 * 1024);
                 // Same exemption as the query guard in `SurfaceClassification`,
                 // and skipped for the same reason: an upstream protocol's
@@ -349,9 +368,11 @@ where
                 }
             }
             StandardWebCallInterceptorKind::Idempotency => {
-                let idempotency_required =
-                    runtime.security_policy.idempotency.require_for_retryable_commands
-                        || state.manifest_idempotent;
+                let idempotency_required = runtime
+                    .security_policy
+                    .idempotency
+                    .require_for_retryable_commands
+                    || state.manifest_idempotent;
                 if idempotency_required
                     && is_idempotent_command(&state.method)
                     && !is_cors_preflight(state)
@@ -376,12 +397,19 @@ where
                         &state.path,
                         state.operation_id.as_deref(),
                         request.headers(),
-                        runtime.security_policy.idempotency.require_body_hash_for_payload,
+                        runtime
+                            .security_policy
+                            .idempotency
+                            .require_body_hash_for_payload,
                     )?;
                     let ttl = Duration::from_secs(
                         runtime.security_policy.idempotency.retention_secs.max(1),
                     );
-                    match runtime.idempotency_store.begin(&store_key, &fingerprint, ttl).await? {
+                    match runtime
+                        .idempotency_store
+                        .begin(&store_key, &fingerprint, ttl)
+                        .await?
+                    {
                         IdempotencyBeginOutcome::Leader => {
                             state.idempotency_key = Some(store_key);
                             state.idempotency_fingerprint = Some(fingerprint);
@@ -420,29 +448,38 @@ where
                                 })?;
                             let verifier = &runtime.credential_verifier;
                             if !runtime.resolver.uses_verified_signatures()
-                                || matches!(runtime.resolver.resolver_production_profile(), crate::resolvers::ResolverProductionProfile::Unspecified)
+                                || matches!(
+                                    runtime.resolver.resolver_production_profile(),
+                                    crate::resolvers::ResolverProductionProfile::Unspecified
+                                )
                             {
                                 return Err(WebFrameworkError::invalid_credentials(
                                     "Deploy admission requires a signature-verifying production resolver",
                                 ));
                             }
                             if let Some(capability) = verifier.verifier_capability() {
-                                let mut resolved = capability.resolve_authenticated_pair(raw_auth, raw_access).await?;
+                                let mut resolved = capability
+                                    .resolve_authenticated_pair(raw_auth, raw_access)
+                                    .await?;
                                 if resolved.verification.is_none()
                                     || resolved.tenancy != principal.tenancy
                                     || resolved.app != principal.app
                                     || resolved.subject.user_id != principal.subject.user_id
-                                    || resolved.subject.subject_type != principal.subject.subject_type
+                                    || resolved.subject.subject_type
+                                        != principal.subject.subject_type
                                     || resolved.auth != principal.auth
                                 {
                                     return Err(WebFrameworkError::invalid_credentials(
                                         "Authenticated deploy identity changed during verification",
                                     ));
                                 }
-                                resolved.verification = Some(crate::request_context::WebCredentialVerification::AppJwt);
+                                resolved.verification =
+                                    Some(crate::request_context::WebCredentialVerification::AppJwt);
                                 state.principal = Some(resolved);
                             } else {
-                                verifier.verify_deploy_pair(principal, raw_auth, raw_access).await?;
+                                verifier
+                                    .verify_deploy_pair(principal, raw_auth, raw_access)
+                                    .await?;
                             }
                             (raw_auth.to_owned(), raw_access.to_owned())
                         };
@@ -479,13 +516,19 @@ where
             StandardWebCallInterceptorKind::CredentialBinding => {
                 if !state.cors_preflight && state.auth_mode == WebAuthMode::DualToken {
                     let configured = runtime.credential_validator.as_deref().ok_or_else(|| {
-                        WebFrameworkError::dependency_unavailable("Verified application credential binding is not configured")
+                        WebFrameworkError::dependency_unavailable(
+                            "Verified application credential binding is not configured",
+                        )
                     })?;
                     let runtime_validator = runtime.credential_verifier.verifier_capability();
                     let verified = runtime_validator.map(crate::deploy_app::VerificationValidator);
-                    let validator = if configured.available() { configured }
-                        else if let Some(capability) = verified.as_ref() { capability }
-                        else { configured };
+                    let validator = if configured.available() {
+                        configured
+                    } else if let Some(capability) = verified.as_ref() {
+                        capability
+                    } else {
+                        configured
+                    };
                     let principal = state.principal.as_ref().ok_or_else(|| {
                         WebFrameworkError::missing_credentials(
                             "Authenticated principal is required",
@@ -509,15 +552,18 @@ where
                     }
                     // Request-context verification above already checked the
                     // exact principal against both raw credentials.
-                    validator.validate_verified(principal, raw_auth, raw_access).await?;
+                    validator
+                        .validate_verified(principal, raw_auth, raw_access)
+                        .await?;
                     crate::deploy_app::verify_context_credentials(state)?;
                 }
             }
             StandardWebCallInterceptorKind::Authorization => {
                 if !state.public_path && !is_cors_preflight(state) {
                     let ctx = state.to_context()?;
-                    if let Err(error) =
-                        runtime.authorization.authorize(&ctx, state.operation_id.as_deref())
+                    if let Err(error) = runtime
+                        .authorization
+                        .authorize(&ctx, state.operation_id.as_deref())
                     {
                         emit_security_event(
                             runtime,
@@ -574,8 +620,9 @@ where
                             }
                         }
                     }
-                    if let Err(error) =
-                        runtime.tenant_isolation.enforce(&ctx, state.operation_id.as_deref())
+                    if let Err(error) = runtime
+                        .tenant_isolation
+                        .enforce(&ctx, state.operation_id.as_deref())
                     {
                         emit_security_event(
                             runtime,
@@ -662,8 +709,10 @@ where
                         let ttl = Duration::from_secs(
                             runtime.security_policy.idempotency.retention_secs.max(1),
                         );
-                        let max_bytes =
-                            runtime.security_policy.idempotency.max_cached_response_bytes;
+                        let max_bytes = runtime
+                            .security_policy
+                            .idempotency
+                            .max_cached_response_bytes;
                         // Observation must not cost the caller its response. A
                         // body that cannot be proven to fit the cache budget
                         // cannot be replayed once it has been read, so the
@@ -691,8 +740,9 @@ where
                         // The budget check above proved the declared length fits,
                         // so a failure here is a transport fault, not an
                         // oversized response.
-                        let bytes =
-                            axum::body::to_bytes(body, max_bytes as usize).await.map_err(|_| {
+                        let bytes = axum::body::to_bytes(body, max_bytes as usize)
+                            .await
+                            .map_err(|_| {
                                 WebFrameworkError::payload_too_large(
                                     "idempotency response exceeds cache limit",
                                 )
@@ -756,12 +806,16 @@ where
                 }
                 if let Some(traceparent) = &state.traceparent {
                     if let Ok(value) = axum::http::HeaderValue::from_str(traceparent) {
-                        response.headers_mut().insert(crate::trace::TRACEPARENT_HEADER, value);
+                        response
+                            .headers_mut()
+                            .insert(crate::trace::TRACEPARENT_HEADER, value);
                     }
                 }
                 if let Some(tracestate) = &state.tracestate {
                     if let Ok(value) = axum::http::HeaderValue::from_str(tracestate) {
-                        response.headers_mut().insert(crate::trace::TRACESTATE_HEADER, value);
+                        response
+                            .headers_mut()
+                            .insert(crate::trace::TRACESTATE_HEADER, value);
                     }
                 }
                 let problem_result = if state.route_auth == Some(RouteAuth::Compatibility) {
@@ -1001,9 +1055,17 @@ where
                 }
                 if state.api_surface == WebApiSurface::GatewayApi && state.public_path {
                     if runtime.auth_require_verified_dual_token_contract() {
-                        let a = state.credentials.auth_token.as_deref().ok_or_else(|| WebFrameworkError::missing_credentials("Authorization is required by deploy admission"))?;
-                        let b = state.credentials.access_token.as_deref().ok_or_else(|| WebFrameworkError::missing_credentials("Access-Token is required by deploy admission"))?;
-                        state.principal = Some(runtime.resolver.resolve_dual_token(a,b).await?);
+                        let a = state.credentials.auth_token.as_deref().ok_or_else(|| {
+                            WebFrameworkError::missing_credentials(
+                                "Authorization is required by deploy admission",
+                            )
+                        })?;
+                        let b = state.credentials.access_token.as_deref().ok_or_else(|| {
+                            WebFrameworkError::missing_credentials(
+                                "Access-Token is required by deploy admission",
+                            )
+                        })?;
+                        state.principal = Some(runtime.resolver.resolve_dual_token(a, b).await?);
                         state.auth_mode = WebAuthMode::DualToken;
                         return Ok(());
                     }
@@ -1031,7 +1093,10 @@ where
                     crate::deploy_app::check_dual_pair(
                         &runtime.resolver,
                         &state.credentials,
-                        runtime.resolver.resolve_dual_token(auth_token, access_token).await?,
+                        runtime
+                            .resolver
+                            .resolve_dual_token(auth_token, access_token)
+                            .await?,
                         runtime.credential_validator.as_deref(),
                     )
                     .await?,
@@ -1344,13 +1409,20 @@ where
         return Ok(());
     }
     let ctx = RateLimitPolicyContext {
-        tenant_id: state.principal.as_ref().map(|principal| principal.tenant_id().to_owned()),
+        tenant_id: state
+            .principal
+            .as_ref()
+            .map(|principal| principal.tenant_id().to_owned()),
         environment: runtime.profile.environment.clone(),
         api_surface: state.api_surface.clone(),
         rate_limit_tier: state.rate_limit_tier,
         operation_id: state.operation_id.clone(),
     };
-    if let Some(overlay) = runtime.dynamic_rate_limit_policy_source.resolve(&ctx).await? {
+    if let Some(overlay) = runtime
+        .dynamic_rate_limit_policy_source
+        .resolve(&ctx)
+        .await?
+    {
         state.resolved_rate_limit = Some(overlay);
     }
     Ok(())
@@ -1367,7 +1439,9 @@ where
         return Ok(());
     }
     let resolved = state.resolved_rate_limit.unwrap_or_else(|| {
-        runtime.rate_limit_resolver.resolve(state, &runtime.security_policy.rate_limit)
+        runtime
+            .rate_limit_resolver
+            .resolve(state, &runtime.security_policy.rate_limit)
     });
     if resolved.max_requests == 0 {
         return Ok(());
@@ -1398,13 +1472,18 @@ where
     // whose principal is not resolved also share one bucket per path+tier, so
     // credential-stuffing is bounded in aggregate. Post-auth traffic is not
     // affected: resolved principals key on their tenant.
-    let aggregate_multiplier = runtime.security_policy.rate_limit.pre_auth_aggregate_multiplier;
+    let aggregate_multiplier = runtime
+        .security_policy
+        .rate_limit
+        .pre_auth_aggregate_multiplier;
     if let Some(multiplier) = aggregate_multiplier {
         if state.principal.is_none() && state.credentials_present() && multiplier > 0 {
             use crate::hashing::hash_key_material;
             let path_hash = hash_key_material(&state.path);
-            let tier_suffix =
-                state.rate_limit_tier.map(|tier| format!(":tier:{tier:?}")).unwrap_or_default();
+            let tier_suffix = state
+                .rate_limit_tier
+                .map(|tier| format!(":tier:{tier:?}"))
+                .unwrap_or_default();
             let aggregate_limit = resolved.max_requests.saturating_mul(multiplier).max(1);
             if let Err(error) = runtime
                 .rate_limit_store
@@ -1439,12 +1518,17 @@ where
     R: WebRequestContextResolver + Clone,
 {
     let profile_ctx = TenantRuntimeProfileContext {
-        tenant_id: state.principal.as_ref().map(|principal| principal.tenant_id().to_owned()),
+        tenant_id: state
+            .principal
+            .as_ref()
+            .map(|principal| principal.tenant_id().to_owned()),
         environment: runtime.profile.environment.clone(),
         api_surface: state.api_surface.clone(),
     };
-    if let Some(profile) =
-        runtime.dynamic_tenant_runtime_profile_source.resolve(&profile_ctx).await?
+    if let Some(profile) = runtime
+        .dynamic_tenant_runtime_profile_source
+        .resolve(&profile_ctx)
+        .await?
     {
         state.tenant_runtime_profile = Some(profile);
     }
@@ -1458,15 +1542,20 @@ async fn try_acquire_tenant_concurrency<R>(
 where
     R: WebRequestContextResolver + Clone,
 {
-    let Some(limit) =
-        state.tenant_runtime_profile.as_ref().and_then(|profile| profile.max_concurrent_requests)
+    let Some(limit) = state
+        .tenant_runtime_profile
+        .as_ref()
+        .and_then(|profile| profile.max_concurrent_requests)
     else {
         return Ok(());
     };
     let Some(key) = state.concurrent_admission_scope_key() else {
         return Ok(());
     };
-    runtime.concurrent_admission_store.try_acquire(&key, limit).await?;
+    runtime
+        .concurrent_admission_store
+        .try_acquire(&key, limit)
+        .await?;
     state.concurrent_admission_key = Some(key);
     Ok(())
 }
@@ -1483,7 +1572,10 @@ where
     let event = SecurityEvent {
         kind,
         request_id: state.request_id_value().map(str::to_owned),
-        tenant_id: state.principal.as_ref().map(|principal| principal.tenant_id().to_owned()),
+        tenant_id: state
+            .principal
+            .as_ref()
+            .map(|principal| principal.tenant_id().to_owned()),
         path: redact_path_template(&state.path),
         method: state.method.clone(),
         api_surface: state.api_surface.clone(),
@@ -1501,8 +1593,11 @@ mod optional_credential_auth_tests {
     use axum::body::Body;
 
     fn state_for(method: &str, path: &str) -> WebCallState {
-        let request =
-            Request::builder().method(method).uri(path).body(Body::empty()).expect("request");
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .expect("request");
         let mut state = WebCallState::from_request(&request);
         state.api_surface = WebApiSurface::AppApi;
         state

@@ -6,7 +6,38 @@ use crate::request_context::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Process-wide default deploy admission bundle installed by the IAM adapter
+/// when an application has an authoritative database pool. Every API host that
+/// does not install a custom admission policy receives this default through
+/// `WebFrameworkBuilder::build`, so independent backend applications enforce
+/// the same deploy application availability rules without per-application
+/// cache/token-validation code.
+#[derive(Clone)]
+pub struct ProcessDeployAppAdmissionDefaults {
+    pub policy: Arc<dyn DeployAppPolicy>,
+    pub trusted_issuers: Vec<String>,
+    pub credential_verifier: Arc<dyn DeployCredentialVerifier>,
+}
+
+static PROCESS_DEPLOY_APP_ADMISSION_DEFAULTS: OnceLock<ProcessDeployAppAdmissionDefaults> =
+    OnceLock::new();
+
+/// Install process-wide deploy admission defaults once per process.
+pub fn install_process_deploy_admission_defaults(
+    defaults: ProcessDeployAppAdmissionDefaults,
+) -> Result<(), String> {
+    PROCESS_DEPLOY_APP_ADMISSION_DEFAULTS
+        .set(defaults)
+        .map_err(|_| "process deploy admission defaults are already installed".to_owned())
+}
+
+/// Return the installed process-wide deploy admission defaults, if any.
+#[must_use]
+pub fn process_deploy_admission_defaults() -> Option<&'static ProcessDeployAppAdmissionDefaults> {
+    PROCESS_DEPLOY_APP_ADMISSION_DEFAULTS.get()
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,7 +101,9 @@ impl<T: DeployAppPolicy + ?Sized> DeployAppPolicy for std::sync::Arc<T> {
 /// authorization and handler execution. Failure fails closed.
 #[async_trait]
 pub trait DeployAppCredentialValidator: Send + Sync {
-    fn available(&self) -> bool { true }
+    fn available(&self) -> bool {
+        true
+    }
     /// Authenticate both tokens first and pass the result into
     /// `validate_verified`. The convenience method is only a default for
     /// validators that hold the raw-token verification keys themselves.
@@ -92,7 +125,9 @@ pub trait DeployAppCredentialValidator: Send + Sync {
 /// insufficient for the deploy admission contract.
 #[async_trait]
 pub trait DeployCredentialVerifier: Send + Sync {
-    fn available(&self) -> bool { true }
+    fn available(&self) -> bool {
+        true
+    }
     async fn verify_deploy_pair(
         &self,
         principal: &WebRequestPrincipal,
@@ -111,9 +146,18 @@ pub trait DeployCredentialVerifier: Send + Sync {
 }
 #[async_trait]
 impl<T: DeployAppCredentialValidator + ?Sized> DeployAppCredentialValidator for std::sync::Arc<T> {
-    fn available(&self) -> bool { (**self).available() }
-    async fn validate_verified(&self, principal: &WebRequestPrincipal, raw_auth: &str, raw_access: &str) -> Result<(), WebFrameworkError> {
-        (**self).validate_verified(principal, raw_auth, raw_access).await
+    fn available(&self) -> bool {
+        (**self).available()
+    }
+    async fn validate_verified(
+        &self,
+        principal: &WebRequestPrincipal,
+        raw_auth: &str,
+        raw_access: &str,
+    ) -> Result<(), WebFrameworkError> {
+        (**self)
+            .validate_verified(principal, raw_auth, raw_access)
+            .await
     }
 }
 
@@ -122,20 +166,33 @@ pub(crate) struct UnconfiguredDeployVerifier;
 pub struct PayloadOnlyProofUnavailable;
 impl PayloadOnlyProofUnavailable {
     pub fn verify_dual_configuration(&self) -> WebFrameworkError {
-        WebFrameworkError::invalid_credentials("Deploy admission requires cryptographic signature verification")
+        WebFrameworkError::invalid_credentials(
+            "Deploy admission requires cryptographic signature verification",
+        )
     }
 }
 #[async_trait]
 impl DeployCredentialVerifier for PayloadOnlyProofUnavailable {
-    fn available(&self) -> bool { false }
-    async fn verify_deploy_pair(&self, _: &WebRequestPrincipal, _: &str, _: &str) -> Result<(), WebFrameworkError> {
-        Err(WebFrameworkError::invalid_credentials("Deploy admission requires cryptographic signature verification"))
+    fn available(&self) -> bool {
+        false
+    }
+    async fn verify_deploy_pair(
+        &self,
+        _: &WebRequestPrincipal,
+        _: &str,
+        _: &str,
+    ) -> Result<(), WebFrameworkError> {
+        Err(WebFrameworkError::invalid_credentials(
+            "Deploy admission requires cryptographic signature verification",
+        ))
     }
 }
 
 #[async_trait]
 impl DeployCredentialVerifier for UnconfiguredDeployVerifier {
-    fn available(&self) -> bool { false }
+    fn available(&self) -> bool {
+        false
+    }
     async fn verify_deploy_pair(
         &self,
         _: &WebRequestPrincipal,
@@ -153,16 +210,29 @@ pub use crate::resolvers::{DeployVerificationCapability, ResolverVerificationCap
 pub struct VerificationValidator(pub Arc<dyn DeployVerificationCapability>);
 #[async_trait]
 impl DeployAppCredentialValidator for VerificationValidator {
-    fn available(&self) -> bool { true }
-    async fn validate_verified(&self, principal: &WebRequestPrincipal, raw_auth: &str, raw_access: &str) -> Result<(), WebFrameworkError> {
-        let verified = self.0.resolve_authenticated_pair(raw_auth, raw_access).await?;
+    fn available(&self) -> bool {
+        true
+    }
+    async fn validate_verified(
+        &self,
+        principal: &WebRequestPrincipal,
+        raw_auth: &str,
+        raw_access: &str,
+    ) -> Result<(), WebFrameworkError> {
+        let verified = self
+            .0
+            .resolve_authenticated_pair(raw_auth, raw_access)
+            .await?;
         if verified.verification.is_none()
-            || verified.tenancy != principal.tenancy || verified.app != principal.app
+            || verified.tenancy != principal.tenancy
+            || verified.app != principal.app
             || verified.subject.user_id != principal.subject.user_id
             || verified.subject.subject_type != principal.subject.subject_type
             || verified.auth != principal.auth
         {
-            return Err(WebFrameworkError::invalid_credentials("The independently authenticated credential does not match this request"));
+            return Err(WebFrameworkError::invalid_credentials(
+                "The independently authenticated credential does not match this request",
+            ));
         }
         Ok(())
     }
@@ -179,14 +249,18 @@ pub struct ValidatingDeployResolver<R> {
 
 #[async_trait]
 impl<T: DeployCredentialVerifier + ?Sized> DeployCredentialVerifier for std::sync::Arc<T> {
-    fn available(&self) -> bool { (**self).available() }
+    fn available(&self) -> bool {
+        (**self).available()
+    }
     async fn verify_deploy_pair(
         &self,
         principal: &WebRequestPrincipal,
         raw_auth: &str,
         raw_access: &str,
     ) -> Result<(), WebFrameworkError> {
-        (**self).verify_deploy_pair(principal, raw_auth, raw_access).await
+        (**self)
+            .verify_deploy_pair(principal, raw_auth, raw_access)
+            .await
     }
     fn verifier_capability(&self) -> Option<Arc<dyn DeployVerificationCapability>> {
         (**self).verifier_capability()
@@ -211,7 +285,9 @@ impl<R: crate::resolvers::WebRequestContextResolver + 'static> DeployCredentialV
 
 impl<R: Clone> Clone for ValidatingDeployResolver<R> {
     fn clone(&self) -> Self {
-        Self { resolver: self.resolver.clone() }
+        Self {
+            resolver: self.resolver.clone(),
+        }
     }
 }
 impl<R> ValidatingDeployResolver<R> {
@@ -235,7 +311,10 @@ fn exact_pair<'a>(
     access: &'a std::collections::BTreeMap<String, Value>,
     key: &str,
 ) -> Result<&'a str, WebFrameworkError> {
-    let value = auth.get(key).and_then(Value::as_str).filter(|v| !v.is_empty() && *v == v.trim());
+    let value = auth
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && *v == v.trim());
     if value.is_none() || access.get(key) != auth.get(key) {
         return Err(WebFrameworkError::invalid_credentials(format!(
             "dual tokens disagree or omit {key}"
@@ -274,7 +353,13 @@ fn verified_pair_view(
                 ))
             })
     }
-    for key in ["tenant_id", "user_id", "app_id", "session_id", "login_scope"] {
+    for key in [
+        "tenant_id",
+        "user_id",
+        "app_id",
+        "session_id",
+        "login_scope",
+    ] {
         let auth_value = text(&auth, key)?;
         let access_value = text(&access, key)?;
         let expected = principal_value(primary, key);
@@ -350,7 +435,9 @@ where
         self.resolver.jwt_production_claim_policy()
     }
     fn uses_verified_signatures(&self) -> bool {
-        self.resolver.uses_verified_signatures() && self.resolver.resolver_production_profile() != crate::resolvers::ResolverProductionProfile::Unspecified
+        self.resolver.uses_verified_signatures()
+            && self.resolver.resolver_production_profile()
+                != crate::resolvers::ResolverProductionProfile::Unspecified
     }
     fn uses_default_api_key_lookup(&self) -> bool {
         self.resolver.uses_default_api_key_lookup()
@@ -391,7 +478,10 @@ where
         raw_auth: &str,
         raw_access: &str,
     ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-        let primary = self.resolver.resolve_dual_token(raw_auth, raw_access).await?;
+        let primary = self
+            .resolver
+            .resolve_dual_token(raw_auth, raw_access)
+            .await?;
         if raw_auth.to_ascii_lowercase().starts_with("bearer ")
             || raw_access.to_ascii_lowercase().starts_with("bearer ")
             || raw_auth.len() > 6112
@@ -402,7 +492,10 @@ where
                 "The dual-token wire shape or header budget is invalid",
             ));
         }
-        if !matches!(primary.verification, Some(WebCredentialVerification::AppJwt)) {
+        if !matches!(
+            primary.verification,
+            Some(WebCredentialVerification::AppJwt)
+        ) {
             return Err(WebFrameworkError::invalid_credentials(
                 "The primary resolver must verify both signed tokens",
             ));
@@ -416,7 +509,10 @@ where
     P: Clone,
 {
     fn clone(&self) -> Self {
-        Self { policy: self.policy.clone(), trusted_issuers: self.trusted_issuers.clone() }
+        Self {
+            policy: self.policy.clone(),
+            trusted_issuers: self.trusted_issuers.clone(),
+        }
     }
 }
 #[derive(Debug)]
@@ -426,10 +522,12 @@ pub struct WebDeployAppPolicy<P> {
     trusted_issuers: Vec<String>,
 }
 
-
 impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
     pub fn new(policy: P, trusted_issuers: Vec<String>) -> Self {
-        Self { policy, trusted_issuers }
+        Self {
+            policy,
+            trusted_issuers,
+        }
     }
 
     pub async fn authorize(
@@ -504,31 +602,64 @@ where
     ) -> Result<(), WebFrameworkError> {
         let protected_application = !state.public_path
             && !state.cors_preflight
-            && matches!(state.api_surface, WebApiSurface::AppApi | WebApiSurface::BackendApi);
+            && matches!(
+                state.api_surface,
+                WebApiSurface::AppApi | WebApiSurface::BackendApi
+            );
         if state.cors_preflight || state.principal.is_none() {
             return if protected_application {
-                Err(WebFrameworkError::invalid_credentials("Deploy admission requires an authenticated dual-token pair"))
+                Err(WebFrameworkError::invalid_credentials(
+                    "Deploy admission requires an authenticated dual-token pair",
+                ))
             } else {
                 Ok(())
             };
         }
         if runtime.credential_verifier.verifier_capability().is_none()
-            && self.verifier.as_ref().is_none_or(|verifier| verifier.verifier_capability().is_none())
+            && self
+                .verifier
+                .as_ref()
+                .is_none_or(|verifier| verifier.verifier_capability().is_none())
         {
             return Err(missing("installed cryptographic verifier"));
         }
-        let principal = state.principal.as_ref().ok_or_else(|| missing("principal"))?;
-        let raw_auth = state.credentials.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
-        let raw_access = state.credentials.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
-        if state.auth_mode != WebAuthMode::DualToken || state.verified_credential_digest != Some(credential_digest(raw_auth, raw_access)) || !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
-            return Err(WebFrameworkError::invalid_credentials("A verified, exact dual-token pair is required for Deploy admission"));
+        let principal = state
+            .principal
+            .as_ref()
+            .ok_or_else(|| missing("principal"))?;
+        let raw_auth = state
+            .credentials
+            .auth_token
+            .as_deref()
+            .ok_or_else(|| missing("auth_token"))?;
+        let raw_access = state
+            .credentials
+            .access_token
+            .as_deref()
+            .ok_or_else(|| missing("access_token"))?;
+        if state.auth_mode != WebAuthMode::DualToken
+            || state.verified_credential_digest != Some(credential_digest(raw_auth, raw_access))
+            || !matches!(
+                principal.verification,
+                Some(WebCredentialVerification::AppJwt)
+            )
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "A verified, exact dual-token pair is required for Deploy admission",
+            ));
         }
         verify_pair_identity(raw_auth, raw_access, principal)?;
-        self.policy.verify_checked_pair(principal.verification, &state.credentials, principal)?;
+        self.policy
+            .verify_checked_pair(principal.verification, &state.credentials, principal)?;
         if state.public_path {
             return Ok(());
         }
-        let app = self.policy.policy.check_request(principal, runtime.route_manifest.as_ref()).await.map_err(availability_error)?;
+        let app = self
+            .policy
+            .policy
+            .check_request(principal, runtime.route_manifest.as_ref())
+            .await
+            .map_err(availability_error)?;
         validate_application(principal, app, &self.policy.policy)
     }
 }
@@ -570,7 +701,10 @@ where
             }
             match state.auth_mode {
                 _ => {
-                    let checked = state.principal.as_ref().ok_or_else(|| missing("principal"))?;
+                    let checked = state
+                        .principal
+                        .as_ref()
+                        .ok_or_else(|| missing("principal"))?;
                     self.policy.verify_checked_pair(
                         checked.verification,
                         &state.credentials,
@@ -608,10 +742,20 @@ fn availability_error(error: DeployAppError) -> WebFrameworkError {
 fn verified_context(
     state: &crate::api_chain::WebCallState,
 ) -> Result<&WebRequestPrincipal, WebFrameworkError> {
-    let principal = state.principal.as_ref().ok_or_else(|| missing("principal"))?;
-    let raw_auth = state.credentials.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
-    let raw_access =
-        state.credentials.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
+    let principal = state
+        .principal
+        .as_ref()
+        .ok_or_else(|| missing("principal"))?;
+    let raw_auth = state
+        .credentials
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| missing("auth_token"))?;
+    let raw_access = state
+        .credentials
+        .access_token
+        .as_deref()
+        .ok_or_else(|| missing("access_token"))?;
     verified_pair_view(raw_auth, raw_access, principal)?;
     if state.verified_credential_digest != Some(credential_digest(raw_auth, raw_access)) {
         return Err(WebFrameworkError::invalid_credentials(
@@ -659,8 +803,10 @@ fn validate_application_strict(
         .with_reason("deploy-app-binding-mismatch"));
     }
     if app.app_status != "ACTIVE" {
-        return Err(WebFrameworkError::forbidden("Deploy application is not active")
-            .with_reason("deploy-app-inactive"));
+        return Err(
+            WebFrameworkError::forbidden("Deploy application is not active")
+                .with_reason("deploy-app-inactive"),
+        );
     }
     Ok(())
 }
@@ -672,8 +818,10 @@ fn validate_application<P: DeployAppPolicy>(
 ) -> Result<(), WebFrameworkError> {
     validate_application_strict(principal, app.clone())?;
     if !policy.is_enabled(&app) {
-        return Err(WebFrameworkError::forbidden("Deploy application is not active")
-            .with_reason("deploy-app-inactive"));
+        return Err(
+            WebFrameworkError::forbidden("Deploy application is not active")
+                .with_reason("deploy-app-inactive"),
+        );
     }
     Ok(())
 }
@@ -691,14 +839,26 @@ impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
         state: &crate::api_chain::WebCallCredentials,
         principal: &WebRequestPrincipal,
     ) -> Result<(), WebFrameworkError> {
-        let raw_auth = state.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
-        let raw_access = state.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
-        if !matches!(proof, Some(crate::request_context::WebCredentialVerification::AppJwt)) {
+        let raw_auth = state
+            .auth_token
+            .as_deref()
+            .ok_or_else(|| missing("auth_token"))?;
+        let raw_access = state
+            .access_token
+            .as_deref()
+            .ok_or_else(|| missing("access_token"))?;
+        if !matches!(
+            proof,
+            Some(crate::request_context::WebCredentialVerification::AppJwt)
+        ) {
             return Err(WebFrameworkError::invalid_credentials(
                 "Deploy admission requires an IAM-verified application session",
             ));
         }
-        if !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
+        if !matches!(
+            principal.verification,
+            Some(WebCredentialVerification::AppJwt)
+        ) {
             return Err(WebFrameworkError::invalid_credentials(
                 "Deploy admission requires an authenticated application session",
             ));
@@ -765,7 +925,13 @@ impl<P: DeployAppPolicy> WebDeployAppPolicy<P> {
                 )
                 .with_reason("deploy-app-claim-mismatch")),
             }
-            for key in ["tenant_id", "user_id", "app_id", "session_id", "login_scope"] {
+            for key in [
+                "tenant_id",
+                "user_id",
+                "app_id",
+                "session_id",
+                "login_scope",
+            ] {
                 let claim = get(key).ok_or_else(|| {
                     WebFrameworkError::invalid_credentials(format!(
                         "Deploy credential is missing {key}"
@@ -812,34 +978,67 @@ pub(crate) fn mark_verified(
 /// wrapping the resolver back through another async interceptor-stage future.
 pub(crate) fn verify_checked_pair_with_policy(
     policy: &crate::jwt_claims::JwtProductionClaimPolicy,
-    raw_auth: &str, raw_access: &str, principal: &WebRequestPrincipal,
+    raw_auth: &str,
+    raw_access: &str,
+    principal: &WebRequestPrincipal,
 ) -> Result<(), WebFrameworkError> {
     let (tenant, app, session) = verified_pair_view(raw_auth, raw_access, principal)?;
-    if tenant != principal.tenant_id() || app != principal.app_id() || principal.session_id() != Some(session.as_str()) || !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token principal is not a verified session for this application"));
+    if tenant != principal.tenant_id()
+        || app != principal.app_id()
+        || principal.session_id() != Some(session.as_str())
+        || !matches!(
+            principal.verification,
+            Some(WebCredentialVerification::AppJwt)
+        )
+    {
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token principal is not a verified session for this application",
+        ));
     }
     let claims = crate::decode_jwt_observations(raw_auth).map_err(|_| missing("auth JWT"))?;
     let access = crate::decode_jwt_observations(raw_access).map_err(|_| missing("access JWT"))?;
     let claims = crate::decode_jwt_observations(raw_auth).map_err(|_| missing("auth JWT"))?;
     let access = crate::decode_jwt_observations(raw_access).map_err(|_| missing("access JWT"))?;
-    let issuer = claims.get("iss").and_then(Value::as_str).unwrap_or_default();
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if (!policy.expected_issuers.is_empty() && !policy.expected_issuers.iter().any(|i| i == issuer))
-        || (!policy.expected_audiences.is_empty() && !policy.expected_audiences.iter().any(|i| i == &app)) {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token claims require a matching issuer and audience"));
+        || (!policy.expected_audiences.is_empty()
+            && !policy.expected_audiences.iter().any(|i| i == &app))
+    {
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token claims require a matching issuer and audience",
+        ));
     }
     for (view, kind) in [(&claims, "auth"), (&access, "access")] {
         if view.get("token_type").and_then(Value::as_str) != Some(kind)
             || !matches!(view.get("token_version"), Some(Value::Number(v)) if v.as_u64() == Some(1))
             || view.get("iss").and_then(Value::as_str) != Some(issuer)
-            || view.get("aud").and_then(Value::as_str) != Some(app.as_str()) {
-            return Err(WebFrameworkError::invalid_credentials("Deploy credential version, type, issuer or audience is not allowed"));
+            || view.get("aud").and_then(Value::as_str) != Some(app.as_str())
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential version, type, issuer or audience is not allowed",
+            ));
         }
         if policy.require_exp && (kind == "auth" || view.get("exp").is_some()) {
-            let exp = view.get("exp").and_then(Value::as_u64).filter(|v| *v > 0)
-                .ok_or_else(|| WebFrameworkError::invalid_credentials("Deploy credential requires a finite expiry"))?;
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| WebFrameworkError::invalid_credentials("Clock unavailable"))?.as_secs();
+            let exp = view
+                .get("exp")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0)
+                .ok_or_else(|| {
+                    WebFrameworkError::invalid_credentials(
+                        "Deploy credential requires a finite expiry",
+                    )
+                })?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| WebFrameworkError::invalid_credentials("Clock unavailable"))?
+                .as_secs();
             if exp <= now.saturating_add(policy.clock_skew_secs) {
-                return Err(WebFrameworkError::invalid_credentials("Deploy credential expired"));
+                return Err(WebFrameworkError::invalid_credentials(
+                    "Deploy credential expired",
+                ));
             }
         }
     }
@@ -854,35 +1053,70 @@ pub(crate) fn check_dual_pair_now<R: crate::resolvers::WebRequestContextResolver
     validator: Option<&dyn DeployAppCredentialValidator>,
 ) -> Result<WebRequestPrincipal, WebFrameworkError> {
     let (tenant, app, session) = verified_pair_view(raw_auth, raw_access, &principal)?;
-    if tenant != principal.tenant_id() || app != principal.app_id() || principal.session_id() != Some(session.as_str()) || !matches!(principal.verification, Some(WebCredentialVerification::AppJwt)) {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token principal is not a verified session for this application"));
+    if tenant != principal.tenant_id()
+        || app != principal.app_id()
+        || principal.session_id() != Some(session.as_str())
+        || !matches!(
+            principal.verification,
+            Some(WebCredentialVerification::AppJwt)
+        )
+    {
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token principal is not a verified session for this application",
+        ));
     }
     let claims = crate::decode_jwt_observations(raw_auth).map_err(|_| missing("auth JWT"))?;
     let access = crate::decode_jwt_observations(raw_access).map_err(|_| missing("access JWT"))?;
-    let issuer = claims.get("iss").and_then(Value::as_str).unwrap_or_default();
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     if (!policy.expected_issuers.is_empty() && !policy.expected_issuers.iter().any(|i| i == issuer))
-        || (!policy.expected_audiences.is_empty() && !policy.expected_audiences.iter().any(|i| i == &app)) {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token claims require a matching issuer and audience"));
+        || (!policy.expected_audiences.is_empty()
+            && !policy.expected_audiences.iter().any(|i| i == &app))
+    {
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token claims require a matching issuer and audience",
+        ));
     }
     for (view, kind) in [(&claims, "auth"), (&access, "access")] {
         if view.get("token_type").and_then(Value::as_str) != Some(kind) {
-            return Err(WebFrameworkError::invalid_credentials("Incorrect deploy credential token type"));
+            return Err(WebFrameworkError::invalid_credentials(
+                "Incorrect deploy credential token type",
+            ));
         }
         // Number only: the verifier's map may stringify numeric claims. A
         // stringified value is not an alternative wire representation.
         if !matches!(view.get("token_version"), Some(Value::Number(v)) if v.as_u64() == Some(1)) {
-            return Err(WebFrameworkError::invalid_credentials("Unsupported deploy credential version"));
+            return Err(WebFrameworkError::invalid_credentials(
+                "Unsupported deploy credential version",
+            ));
         }
         if view.get("iss").and_then(Value::as_str) != Some(issuer)
-            || view.get("aud").and_then(Value::as_str) != Some(app.as_str()) {
-            return Err(WebFrameworkError::invalid_credentials("Deploy credential issuer or audience is not allowed"));
+            || view.get("aud").and_then(Value::as_str) != Some(app.as_str())
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Deploy credential issuer or audience is not allowed",
+            ));
         }
         if policy.require_exp && (kind == "auth" || view.get("exp").is_some()) {
-            let exp = view.get("exp").and_then(Value::as_u64).filter(|v| *v > 0)
-                .ok_or_else(|| WebFrameworkError::invalid_credentials("Deploy credential requires a finite expiry"))?;
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| WebFrameworkError::invalid_credentials("Clock unavailable"))?.as_secs();
+            let exp = view
+                .get("exp")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0)
+                .ok_or_else(|| {
+                    WebFrameworkError::invalid_credentials(
+                        "Deploy credential requires a finite expiry",
+                    )
+                })?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| WebFrameworkError::invalid_credentials("Clock unavailable"))?
+                .as_secs();
             if exp <= now.saturating_add(policy.clock_skew_secs) {
-                return Err(WebFrameworkError::invalid_credentials("Deploy credential expired"));
+                return Err(WebFrameworkError::invalid_credentials(
+                    "Deploy credential expired",
+                ));
             }
         }
     }
@@ -898,8 +1132,14 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
     principal: WebRequestPrincipal,
     validator: Option<&dyn DeployAppCredentialValidator>,
 ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-    let raw_auth = credentials.auth_token.as_deref().ok_or_else(|| missing("auth_token"))?;
-    let raw_access = credentials.access_token.as_deref().ok_or_else(|| missing("access_token"))?;
+    let raw_auth = credentials
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| missing("auth_token"))?;
+    let raw_access = credentials
+        .access_token
+        .as_deref()
+        .ok_or_else(|| missing("access_token"))?;
     let principal = if principal.session_id().is_some_and(|id| !id.is_empty())
         && !principal.app_id().is_empty()
         && !principal.tenant_id().is_empty()
@@ -950,7 +1190,13 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
             ));
         }
         let _ = string(claims, "app_id")?.as_bytes();
-        for key in ["tenant_id", "user_id", "app_id", "login_scope", "session_id"] {
+        for key in [
+            "tenant_id",
+            "user_id",
+            "app_id",
+            "login_scope",
+            "session_id",
+        ] {
             if string(claims, key)? != principal_value(&principal, key) {
                 return Err(WebFrameworkError::invalid_credentials(format!(
                     "{kind} token conflicts on {key}"
@@ -974,7 +1220,9 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
         }
     }
     if let Some(validator) = validator {
-        validator.validate_verified(&principal, raw_auth, raw_access).await?;
+        validator
+            .validate_verified(&principal, raw_auth, raw_access)
+            .await?;
     }
     let principal_check = principal.clone();
     // Claims, binding and the installed independent verifier finish against
@@ -984,7 +1232,10 @@ pub(crate) async fn check_dual_pair<R: crate::resolvers::WebRequestContextResolv
 
     let reproved = resolver.resolve_dual_token(raw_auth, raw_access).await?;
     let mut principal = principal_check;
-    if matches!(reproved.verification, Some(WebCredentialVerification::AppJwt)) {
+    if matches!(
+        reproved.verification,
+        Some(WebCredentialVerification::AppJwt)
+    ) {
         principal.verification = reproved.verification;
     }
     if reproved.tenant_id() != principal.tenant_id()
@@ -1008,34 +1259,64 @@ pub(crate) async fn resolve_verified_pair<R: crate::resolvers::WebRequestContext
 ) -> Result<WebRequestPrincipal, WebFrameworkError> {
     if raw_auth.to_ascii_lowercase().starts_with("bearer ")
         || raw_access.to_ascii_lowercase().starts_with("bearer ")
-        || raw_auth.len() > 6112 || raw_access.len() > 6112
+        || raw_auth.len() > 6112
+        || raw_access.len() > 6112
         || raw_auth.len() + raw_access.len() > 16214
     {
         return Err(missing("bounded canonical JWT pair"));
     }
     if !resolver.uses_verified_signatures()
-        || matches!(resolver.resolver_production_profile(), crate::resolvers::ResolverProductionProfile::Unspecified)
+        || matches!(
+            resolver.resolver_production_profile(),
+            crate::resolvers::ResolverProductionProfile::Unspecified
+        )
     {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token deploy admission requires an authenticated production resolver"));
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token deploy admission requires an authenticated production resolver",
+        ));
     }
     let Some(capability) = verifier.verifier_capability() else {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token deploy admission requires an installed cryptographic verifier"));
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token deploy admission requires an installed cryptographic verifier",
+        ));
     };
-    let mut principal = capability.resolve_authenticated_pair(raw_auth, raw_access).await?;
+    let mut principal = capability
+        .resolve_authenticated_pair(raw_auth, raw_access)
+        .await?;
     if principal.verification.is_none() {
-        return Err(WebFrameworkError::invalid_credentials("Dual-token credential proof is missing"));
+        return Err(WebFrameworkError::invalid_credentials(
+            "Dual-token credential proof is missing",
+        ));
     }
     principal.verification = Some(WebCredentialVerification::AppJwt);
     Ok(principal)
 }
 
-fn verify_pair_identity(auth: &str, access: &str, principal: &WebRequestPrincipal) -> Result<(), WebFrameworkError> {
+fn verify_pair_identity(
+    auth: &str,
+    access: &str,
+    principal: &WebRequestPrincipal,
+) -> Result<(), WebFrameworkError> {
     let a = crate::decode_jwt_observations(auth).map_err(|_| missing("auth JWT"))?;
     let b = crate::decode_jwt_observations(access).map_err(|_| missing("access JWT"))?;
-    for key in ["tenant_id", "user_id", "app_id", "session_id", "login_scope"] {
-        let value = a.get(key).and_then(Value::as_str).filter(|v| !v.is_empty() && *v == v.trim());
-        if value.is_none() || b.get(key).and_then(Value::as_str) != value || principal_value(principal, key) != value.unwrap_or_default() {
-            return Err(WebFrameworkError::invalid_credentials("The signed pair host bindings disagree"));
+    for key in [
+        "tenant_id",
+        "user_id",
+        "app_id",
+        "session_id",
+        "login_scope",
+    ] {
+        let value = a
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && *v == v.trim());
+        if value.is_none()
+            || b.get(key).and_then(Value::as_str) != value
+            || principal_value(principal, key) != value.unwrap_or_default()
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "The signed pair host bindings disagree",
+            ));
         }
     }
     Ok(())
@@ -1097,7 +1378,9 @@ mod tests {
             &self,
             _: &str,
         ) -> Result<WebRequestPrincipal, WebFrameworkError> {
-            Err(WebFrameworkError::invalid_credentials("not a bootstrap route"))
+            Err(WebFrameworkError::invalid_credentials(
+                "not a bootstrap route",
+            ))
         }
     }
     #[derive(Clone)]
@@ -1110,7 +1393,9 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<(), WebFrameworkError> {
-            Err(WebFrameworkError::invalid_credentials("company issuer has revoked the pair"))
+            Err(WebFrameworkError::invalid_credentials(
+                "company issuer has revoked the pair",
+            ))
         }
     }
     #[async_trait]
@@ -1143,7 +1428,9 @@ mod tests {
     #[tokio::test]
     async fn pair_checker_refuses_revoked_pairs_and_matches_final_state_to_identity() {
         let (auth, access) = issuer_pair("4150");
-        assert!(resolve_verified_pair(&StubResolver, None, &auth, &access).await.is_err());
+        assert!(resolve_verified_pair(&StubResolver, None, &auth, &access)
+            .await
+            .is_err());
         let resolver = ValidatingDeployResolver::new(StubResolver);
         let (_, wrong) = issuer_pair("4151");
         assert!(resolve_verified_pair(
@@ -1200,7 +1487,9 @@ pub struct LayeredDeployResolver<P> {
 impl<P> LayeredDeployResolver<P> {
     #[must_use]
     pub fn new(admission: P) -> Self {
-        Self { admission: std::sync::Arc::new(admission) }
+        Self {
+            admission: std::sync::Arc::new(admission),
+        }
     }
 }
 #[async_trait]
@@ -1211,7 +1500,9 @@ impl<P: DeployCredentialVerifier> DeployCredentialVerifier for LayeredDeployReso
         raw_auth: &str,
         raw_access: &str,
     ) -> Result<(), WebFrameworkError> {
-        self.admission.verify_deploy_pair(principal, raw_auth, raw_access).await
+        self.admission
+            .verify_deploy_pair(principal, raw_auth, raw_access)
+            .await
     }
 }
 #[async_trait]
