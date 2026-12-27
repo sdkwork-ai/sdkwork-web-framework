@@ -759,8 +759,24 @@ where
                             .insert(crate::trace::TRACESTATE_HEADER, value);
                     }
                 }
-                let problem_result = if state.route_auth == Some(RouteAuth::Compatibility) {
-                    Ok(())
+                // Vendor-compatibility operations (`API_SPEC.md` §4.5.2) mirror
+                // the upstream platform's error wire exactly. Normalizing their
+                // non-ProblemDetail 4xx/5xx bodies to the SDKWork `50301`
+                // ProblemDetail destroys the provider/gateway error code and
+                // actionable sentence before the host's vendor-error layer can
+                // see it. Preserve every declared external protocol path — both
+                // the profile prefix declaration and the operation-level route
+                // declaration — exactly as `API_SPEC.md` §15 requires.
+                let problem_result = if request_uses_external_wire(state, runtime) {
+                    // External protocol bodies already follow their vendor's
+                    // schema. A ProblemDetail a framework/host layer produced is
+                    // still enriched with correlation fields; non-ProblemDetail
+                    // vendor errors are passed through byte for byte.
+                    crate::problem::enrich_problem_response(
+                        state.problem_correlation(),
+                        response,
+                    )
+                    .await
                 } else {
                     crate::problem::normalize_problem_response(
                         state.problem_correlation(),
@@ -1258,6 +1274,18 @@ where
 
 fn is_cors_preflight(state: &WebCallState) -> bool {
     state.cors_preflight
+}
+
+/// Whether the response for this request must keep the external platform's
+/// wire contract instead of the SDKWork ProblemDetail normalization.
+fn request_uses_external_wire<R>(state: &WebCallState, runtime: &WebCallRuntime<R>) -> bool
+where
+    R: WebRequestContextResolver + Clone,
+{
+    state.route_auth == Some(RouteAuth::Compatibility)
+        || runtime.profile.is_external_protocol_path(&state.path)
+        || matched_route(state, runtime)
+            .is_some_and(|route| route.external_wire_protocol.is_some())
 }
 
 fn matched_route<R>(state: &WebCallState, runtime: &WebCallRuntime<R>) -> Option<HttpRoute>

@@ -805,6 +805,134 @@ async fn declared_external_protocol_prefix_suspends_the_context_selector_guard()
     assert_eq!(WebApiSurface::OpenApi, state.api_surface);
 }
 
+/// `API_SPEC.md` §4.5.2 / §15: a declared external-wire operation keeps the
+/// vendor's own error wire. Normalizing a Cloud Router `503
+/// organization_account_group_unavailable` body into a generic `50301`
+/// ProblemDetail erased the error code and the actionable sentence before the
+/// vendor-error presentation layer could pass it to the caller.
+#[tokio::test]
+async fn external_wire_route_preserves_vendor_error_body_through_response_identity() {
+    use crate::request_context::WebApiSurface;
+    use sdkwork_web_contract::{HttpMethod, HttpRoute};
+
+    const VENDOR_BODY: &str = r#"{"type":"error","error":{"type":"api_error","message":"organization login scope has 16 organization-scoped upstream account group(s), but none is selected as the default; mark one as the default for this capability"},"request_id":"vendor-req-1"}"#;
+    const API_KEY: &str = "api_key_id=key-1;tenant_id=100001;user_id=30;app_id=appbase";
+
+    const EXTERNAL_ROUTES: &[HttpRoute] = &[HttpRoute::api_key(
+        HttpMethod::Post,
+        "/anthropic/v1/messages",
+        "Chat",
+        "anthropicCreateMessage",
+    )
+    .with_external_wire_protocol("anthropic-messages")];
+
+    let runtime = WebCallRuntime::new(DefaultOpenApiWebRequestContextResolver::default())
+        .with_profile(WebRequestContextProfile {
+            open_api_prefixes: vec!["/anthropic/v1".to_owned()],
+            external_protocol_prefixes: vec!["/anthropic/v1".to_owned()],
+            ..Default::default()
+        })
+        .with_route_manifest(HttpRouteManifest::new(EXTERNAL_ROUTES));
+    let chain = WebCallInterceptorChain::standard();
+
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/anthropic/v1/messages")
+        .header("X-API-Key", API_KEY)
+        .body(Body::empty())
+        .expect("request");
+    let mut state = WebCallState::from_request(&request);
+    chain
+        .before(&mut state, &mut request, &runtime)
+        .await
+        .expect("external route authenticates");
+    assert_eq!(WebApiSurface::OpenApi, state.api_surface);
+
+    let mut response = Response::builder()
+        .status(503)
+        .header("content-type", "application/json")
+        .header("x-request-id", "vendor-req-1")
+        .body(Body::from(VENDOR_BODY))
+        .expect("response");
+    chain
+        .after(&state, &mut response, &runtime)
+        .await
+        .expect("response identity runs");
+    assert_eq!(503, response.status().as_u16());
+    assert_eq!(
+        "application/json",
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("vendor json");
+    assert_eq!("error", payload["type"]);
+    assert_eq!("api_error", payload["error"]["type"]);
+    assert!(payload["error"]["message"]
+        .as_str()
+        .expect("message")
+        .contains("organization login scope"));
+    assert_eq!(
+        VENDOR_BODY.as_bytes(),
+        body.as_ref(),
+        "the vendor error body must reach the client byte for byte"
+    );
+
+    // Control: the same SDKWork-owned path without an external protocol
+    // declaration still normalizes to the standard 50301 ProblemDetail.
+    const SDKWORK_ROUTES: &[HttpRoute] = &[HttpRoute::api_key(
+        HttpMethod::Post,
+        "/anthropic/v1/messages",
+        "Chat",
+        "anthropicCreateMessage",
+    )];
+    let sdkwork_runtime =
+        WebCallRuntime::new(DefaultOpenApiWebRequestContextResolver::default())
+            .with_profile(WebRequestContextProfile {
+                open_api_prefixes: vec!["/anthropic/v1".to_owned()],
+                ..Default::default()
+            })
+            .with_route_manifest(HttpRouteManifest::new(SDKWORK_ROUTES));
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/anthropic/v1/messages")
+        .header("X-API-Key", API_KEY)
+        .body(Body::empty())
+        .expect("request");
+    let mut state = WebCallState::from_request(&request);
+    chain
+        .before(&mut state, &mut request, &sdkwork_runtime)
+        .await
+        .expect("SDKWork route authenticates");
+    let mut response = Response::builder()
+        .status(503)
+        .header("content-type", "application/json")
+        .body(Body::from(VENDOR_BODY))
+        .expect("response");
+    chain
+        .after(&state, &mut response, &sdkwork_runtime)
+        .await
+        .expect("response identity runs");
+    assert_eq!(
+        "application/problem+json",
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+    assert_eq!(50301, payload["code"].as_i64().expect("code"));
+}
+
 #[tokio::test]
 async fn audit_fact_includes_tenant_and_user_from_principal() {
     use std::sync::{Arc, Mutex};
