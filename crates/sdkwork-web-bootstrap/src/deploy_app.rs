@@ -166,6 +166,41 @@ static PROCESS_DEPLOY_ADMISSION_TASKS: std::sync::OnceLock<
     std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 > = std::sync::OnceLock::new();
 
+/// Synchronous variant for resolver constructors that already hold a
+/// PostgreSQL pool. Requires an active Tokio runtime for the periodic refresh
+/// and owner-change listener tasks.
+pub fn install_process_postgres_deploy_admission_sync(
+    pool: sqlx::PgPool,
+    _environment: &str,
+    trusted_issuers: Vec<String>,
+    credential_verifier: Arc<dyn DeployCredentialVerifier>,
+) -> Result<(), String> {
+    if sdkwork_web_core::process_deploy_admission_defaults().is_some() {
+        return Ok(());
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err("deploy admission defaults require an active Tokio runtime".into());
+    }
+    let source = Arc::new(PostgresDeployAppSource::new(pool));
+    let cache = DeployAppPolicyCache::new(
+        source,
+        DEPLOY_APP_REFRESH_INTERVAL_SECONDS,
+        DEPLOY_APP_CACHE_CAPACITY,
+    );
+    let (expire, listener) = cache.start_background();
+    let tasks = PROCESS_DEPLOY_ADMISSION_TASKS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut guard) = tasks.lock() {
+        guard.push(expire);
+        guard.push(listener);
+    }
+    let policy: Arc<dyn DeployAppPolicy> = cache;
+    install_process_deploy_admission_defaults(ProcessDeployAppAdmissionDefaults {
+        policy,
+        trusted_issuers,
+        credential_verifier,
+    })
+}
+
 /// Install the default deploy admission policy for this process from the
 /// application's shared PostgreSQL pool. Idempotent per process; subsequent
 /// calls leave the first installed policy in place.

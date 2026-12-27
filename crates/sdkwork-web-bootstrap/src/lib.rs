@@ -39,9 +39,9 @@ pub use catalog_cache::{
 };
 pub use deploy_app::{
     build_deploy_app_admission, install_process_postgres_deploy_admission,
-    listen_for_deploy_app_changes, DeployAppAdmission, DeployAppAdmissionConfig,
-    PostgresDeployAppSource, DEPLOY_APP_CACHE_CAPACITY, DEPLOY_APP_CHANGE_CHANNEL,
-    DEPLOY_APP_REFRESH_INTERVAL_SECONDS,
+    install_process_postgres_deploy_admission_sync, listen_for_deploy_app_changes,
+    DeployAppAdmission, DeployAppAdmissionConfig, PostgresDeployAppSource,
+    DEPLOY_APP_CACHE_CAPACITY, DEPLOY_APP_CHANGE_CHANNEL, DEPLOY_APP_REFRESH_INTERVAL_SECONDS,
 };
 pub use env_config::{
     application_cors_layer_from_env, application_security_policy_from_env,
