@@ -429,69 +429,10 @@ where
                         state.principal.as_ref().and_then(|p| p.verification),
                         Some(crate::request_context::WebCredentialVerification::AppJwt)
                     );
-                    if request_verified {
-                        let verified = {
-                            let principal = state.principal.as_ref().ok_or_else(|| {
-                                WebFrameworkError::invalid_credentials(
-                                    "A verified dual-token principal is required",
-                                )
-                            })?;
-                            let raw_auth =
-                                state.credentials.auth_token.as_deref().ok_or_else(|| {
-                                    WebFrameworkError::missing_credentials("auth_token is required")
-                                })?;
-                            let raw_access =
-                                state.credentials.access_token.as_deref().ok_or_else(|| {
-                                    WebFrameworkError::missing_credentials(
-                                        "access_token is required",
-                                    )
-                                })?;
-                            let verifier = &runtime.credential_verifier;
-                            if !runtime.resolver.uses_verified_signatures()
-                                || matches!(
-                                    runtime.resolver.resolver_production_profile(),
-                                    crate::resolvers::ResolverProductionProfile::Unspecified
-                                )
-                            {
-                                return Err(WebFrameworkError::invalid_credentials(
-                                    "Deploy admission requires a signature-verifying production resolver",
-                                ));
-                            }
-                            if let Some(capability) = verifier.verifier_capability() {
-                                let mut resolved = capability
-                                    .resolve_authenticated_pair(raw_auth, raw_access)
-                                    .await?;
-                                if resolved.verification.is_none()
-                                    || resolved.tenancy != principal.tenancy
-                                    || resolved.app != principal.app
-                                    || resolved.subject.user_id != principal.subject.user_id
-                                    || resolved.subject.subject_type
-                                        != principal.subject.subject_type
-                                    || resolved.auth != principal.auth
-                                {
-                                    return Err(WebFrameworkError::invalid_credentials(
-                                        "Authenticated deploy identity changed during verification",
-                                    ));
-                                }
-                                resolved.verification =
-                                    Some(crate::request_context::WebCredentialVerification::AppJwt);
-                                state.principal = Some(resolved);
-                            } else {
-                                verifier
-                                    .verify_deploy_pair(principal, raw_auth, raw_access)
-                                    .await?;
-                            }
-                            (raw_auth.to_owned(), raw_access.to_owned())
-                        };
-                        crate::deploy_app::record_verified_credentials(
-                            state,
-                            &verified.0,
-                            &verified.1,
-                        );
-                    } else if runtime.auth_require_verified_dual_token_contract() {
-                        return Err(WebFrameworkError::invalid_credentials(
-                            "The request resolver has not verified both tokens",
-                        ));
+                    if request_verified || runtime.auth_require_verified_dual_token_contract() {
+                        verify_dual_token_request(state, runtime).await?;
+                    } else {
+                        state.verified_credential_digest = None;
                     }
                 } else {
                     state.verified_credential_digest = None;
@@ -895,6 +836,74 @@ fn validate_idempotency_key(value: &str) -> Result<(), WebFrameworkError> {
         )
         .with_reason("invalid-idempotency-key"));
     }
+    Ok(())
+}
+
+/// Verify the exact dual-token pair against the installed credential verifier
+/// before the deploy admission contract may consume the principal. The
+/// request-context resolver may already authenticate the pair from the
+/// authoritative session store without setting the deploy verification marker;
+/// the verifier capability is the authority that adds it.
+async fn verify_dual_token_request<R>(
+    state: &mut WebCallState,
+    runtime: &WebCallRuntime<R>,
+) -> Result<(), WebFrameworkError>
+where
+    R: WebRequestContextResolver + Clone,
+{
+    let existing = state.principal.as_ref().cloned().ok_or_else(|| {
+        WebFrameworkError::invalid_credentials("A verified dual-token principal is required")
+    })?;
+    let raw_auth = state
+        .credentials
+        .auth_token
+        .as_deref()
+        .ok_or_else(|| WebFrameworkError::missing_credentials("auth_token is required"))?
+        .to_owned();
+    let raw_access = state
+        .credentials
+        .access_token
+        .as_deref()
+        .ok_or_else(|| WebFrameworkError::missing_credentials("access_token is required"))?
+        .to_owned();
+    let verifier = &runtime.credential_verifier;
+    if !runtime.resolver.uses_verified_signatures()
+        || matches!(
+            runtime.resolver.resolver_production_profile(),
+            crate::resolvers::ResolverProductionProfile::Unspecified
+        )
+    {
+        return Err(WebFrameworkError::invalid_credentials(
+            "Deploy admission requires a signature-verifying production resolver",
+        ));
+    }
+    if let Some(capability) = verifier.verifier_capability() {
+        let mut resolved = capability
+            .resolve_authenticated_pair(&raw_auth, &raw_access)
+            .await?;
+        if resolved.verification.is_none()
+            || resolved.tenancy != existing.tenancy
+            || resolved.app != existing.app
+            || resolved.subject.user_id != existing.subject.user_id
+            || resolved.subject.subject_type != existing.subject.subject_type
+            || resolved.auth != existing.auth
+        {
+            return Err(WebFrameworkError::invalid_credentials(
+                "Authenticated deploy identity changed during verification",
+            ));
+        }
+        resolved.verification = Some(crate::request_context::WebCredentialVerification::AppJwt);
+        state.principal = Some(resolved);
+    } else {
+        verifier
+            .verify_deploy_pair(&existing, &raw_auth, &raw_access)
+            .await?;
+        let principal = state.principal.as_mut().ok_or_else(|| {
+            WebFrameworkError::invalid_credentials("A verified dual-token principal is required")
+        })?;
+        principal.verification = Some(crate::request_context::WebCredentialVerification::AppJwt);
+    }
+    crate::deploy_app::record_verified_credentials(state, &raw_auth, &raw_access);
     Ok(())
 }
 
