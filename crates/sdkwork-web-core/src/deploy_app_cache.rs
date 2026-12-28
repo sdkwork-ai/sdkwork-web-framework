@@ -234,6 +234,11 @@ enum Lookup {
     Miss,
 }
 
+enum SharedLookup {
+    Hit(Option<DeployApplication>),
+    Miss,
+}
+
 impl DeployAppPolicyCache {
     pub fn new(source: Arc<dyn DeployAppSource>, ttl_seconds: u64, capacity: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -345,7 +350,14 @@ impl DeployAppPolicyCache {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
-        self.timeout_call(async move { Ok(slot.lock_owned().await) })
+        // A shared miss may run several bounded owner lookups and Redis
+        // publications under the slot; waiters should observe that in-flight
+        // refresh instead of failing closed on the 1-second operation timeout.
+        let wait = self
+            .timeout
+            .saturating_mul(3)
+            .clamp(Duration::from_secs(1), Duration::from_secs(5));
+        tokio::time::timeout(wait, slot.lock_owned())
             .await
             .map_err(|_| "deploy status refresh is busy".to_owned())
     }
@@ -412,16 +424,20 @@ impl DeployAppPolicyCache {
             state.generation = state.generation.wrapping_add(1);
         }
     }
-    async fn load_shared_locked(
+    async fn read_shared_snapshot_locked(
         &self,
         key: &(String, String),
-        generation: Option<u64>,
-    ) -> Result<Option<DeployApplication>, String> {
+    ) -> Result<SharedLookup, String> {
         let Some(backend) = &self.backend else {
             return Err("deploy distributed cache is not configured".into());
         };
         let (tenant, app) = (&key.0, &key.1);
         let ttl_ms = self.ttl_ms();
+        let generation = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
         match self.timeout_call(backend.read(tenant, app, ttl_ms)).await? {
             Some((snapshot, remaining)) if remaining > 0 => {
                 let application = self.validate_snapshot(tenant, app, &snapshot)?;
@@ -429,16 +445,16 @@ impl DeployAppPolicyCache {
                 if !self.commit_at_revision(
                     key.clone(),
                     application.clone(),
-                    generation,
+                    Some(generation),
                     revision,
                     remaining,
                 ) {
                     return Err("deploy status changed during cache lookup".into());
                 }
-                Ok(application)
+                Ok(SharedLookup::Hit(application))
             }
             Some((_, _)) => Err("invalid deploy cache TTL".into()),
-            None => self.load_owner_shared_locked(key, generation).await,
+            None => Ok(SharedLookup::Miss),
         }
     }
     async fn load_owner_shared_locked(
@@ -773,16 +789,33 @@ impl DeployAppPolicy for DeployAppPolicyCache {
                 Err(error) => Err(DeployAppError::Unavailable(error)),
             };
         }
+        // Shared reads are lock-free so concurrent requests for the same
+        // application are not serialized behind one slot mutex. Only a shared
+        // miss takes the slot to refresh from the authoritative owner once.
+        match self.read_shared_snapshot_locked(&key).await {
+            Ok(SharedLookup::Hit(application)) => {
+                return application.ok_or(DeployAppError::NotFound);
+            }
+            Ok(SharedLookup::Miss) => {}
+            Err(error) => return Err(DeployAppError::Unavailable(error)),
+        }
         let _guard = self
             .lock_slot(&key)
             .await
             .map_err(DeployAppError::Unavailable)?;
+        match self.read_shared_snapshot_locked(&key).await {
+            Ok(SharedLookup::Hit(application)) => {
+                return application.ok_or(DeployAppError::NotFound);
+            }
+            Ok(SharedLookup::Miss) => {}
+            Err(error) => return Err(DeployAppError::Unavailable(error)),
+        }
         let generation = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .generation;
-        match self.load_shared_locked(&key, Some(generation)).await {
+        match self.load_owner_shared_locked(&key, Some(generation)).await {
             Ok(Some(application)) => Ok(application),
             Ok(None) => Err(DeployAppError::NotFound),
             Err(error) => Err(DeployAppError::Unavailable(error)),
@@ -790,5 +823,122 @@ impl DeployAppPolicy for DeployAppPolicyCache {
     }
     fn is_enabled(&self, app: &DeployApplication) -> bool {
         app.app_status == "ACTIVE"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+
+    struct FixedSource;
+
+    #[async_trait]
+    impl DeployAppSource for FixedSource {
+        async fn load(&self, tenant: &str, app: &str) -> Result<Option<DeployApplication>, String> {
+            Ok(Some(application(tenant, app)))
+        }
+    }
+
+    struct SlowSharedBackend;
+
+    #[async_trait]
+    impl DeployAppRefreshBackend for SlowSharedBackend {
+        async fn read(
+            &self,
+            tenant: &str,
+            app: &str,
+            _max_ttl_ms: u64,
+        ) -> Result<Option<(AdmissionSnapshot, u64)>, String> {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(Some((
+                AdmissionSnapshot {
+                    application: Some(application(tenant, app)),
+                    revision: 7,
+                    uuid: Some("snapshot-uuid".to_owned()),
+                },
+                60_000,
+            )))
+        }
+
+        async fn acquire_lease(
+            &self,
+            _tenant: &str,
+            _app: &str,
+            _lease_ms: u64,
+        ) -> Result<Option<String>, String> {
+            Err("unused".into())
+        }
+
+        async fn publish(
+            &self,
+            _key: LeaseKey<'_>,
+            _snapshot: &AdmissionSnapshot,
+            _ttl_ms: u64,
+        ) -> Result<bool, String> {
+            Err("unused".into())
+        }
+
+        async fn publish_revision(
+            &self,
+            _key: LeaseKey<'_>,
+            _snapshot: &AdmissionSnapshot,
+            _ttl_ms: u64,
+            _revision: i64,
+        ) -> Result<bool, String> {
+            Err("unused".into())
+        }
+
+        async fn release(&self, _key: LeaseKey<'_>) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn invalidate(&self, _tenant: &str, _app: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn fence(&self, _tenant: &str, _app: &str) -> Result<u64, String> {
+            Err("unused".into())
+        }
+
+        async fn clear(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn foreign_epoch(&self) -> String {
+            "test-epoch".to_owned()
+        }
+
+        fn generation(&self) -> String {
+            "test-generation".to_owned()
+        }
+    }
+
+    fn application(tenant: &str, app: &str) -> DeployApplication {
+        DeployApplication {
+            id: app.to_owned(),
+            tenant_id: tenant.to_owned(),
+            app_status: "ACTIVE".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_cache_hits_run_concurrently_without_lock_timeouts() {
+        let cache = DeployAppPolicyCache::new(Arc::new(FixedSource), 900, 64)
+            .with_refresh_backend(Arc::new(SlowSharedBackend));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let cache = Arc::clone(&cache);
+            tasks.spawn(async move { cache.check("100001", "app").await });
+        }
+        let mut succeeded = 0_usize;
+        while let Some(result) = tasks.join_next().await {
+            let application = result
+                .expect("task must not panic")
+                .expect("shared hit must not time out behind the slot mutex");
+            assert_eq!("ACTIVE", application.app_status);
+            succeeded += 1;
+        }
+        assert_eq!(64, succeeded);
     }
 }
