@@ -10,6 +10,8 @@ pub enum WebFrameworkErrorKind {
     InvalidCredentials,
     RevokedCredentials,
     Forbidden,
+    TenantAccessDenied,
+    OrganizationAccessDenied,
     BadRequest,
     UnprocessableEntity,
     Conflict,
@@ -33,10 +35,6 @@ pub struct WebFrameworkError {
     pub auth_profile: Option<String>,
     pub failed_stage: Option<String>,
     pub reason: Option<String>,
-    /// More specific registered platform result code when one HTTP kind
-    /// (`403`) carries several semantic denials, such as tenant vs
-    /// organization scope rejection (`40303` / `40304`).
-    pub result_code_override: Option<i32>,
 }
 
 pub type AppRequestContextError = WebFrameworkError;
@@ -51,21 +49,15 @@ impl WebFrameworkError {
             auth_profile: None,
             failed_stage: None,
             reason: None,
-            result_code_override: None,
         }
     }
 
-    pub fn with_result_code(mut self, code: i32) -> Self {
-        self.result_code_override = Some(code);
-        self
-    }
-
     pub fn tenant_access_denied(message: impl Into<String>) -> Self {
-        Self::new(WebFrameworkErrorKind::Forbidden, message).with_result_code(40303)
+        Self::new(WebFrameworkErrorKind::TenantAccessDenied, message)
     }
 
     pub fn organization_access_denied(message: impl Into<String>) -> Self {
-        Self::new(WebFrameworkErrorKind::Forbidden, message).with_result_code(40304)
+        Self::new(WebFrameworkErrorKind::OrganizationAccessDenied, message)
     }
 
     pub fn missing_credentials(message: impl Into<String>) -> Self {
@@ -130,7 +122,6 @@ impl WebFrameworkError {
             auth_profile: None,
             failed_stage: None,
             reason: None,
-            result_code_override: None,
         }
     }
 
@@ -175,7 +166,9 @@ impl WebFrameworkError {
             | WebFrameworkErrorKind::ExpiredCredentials
             | WebFrameworkErrorKind::InvalidCredentials
             | WebFrameworkErrorKind::RevokedCredentials => StatusCode::UNAUTHORIZED,
-            WebFrameworkErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            WebFrameworkErrorKind::Forbidden
+            | WebFrameworkErrorKind::TenantAccessDenied
+            | WebFrameworkErrorKind::OrganizationAccessDenied => StatusCode::FORBIDDEN,
             WebFrameworkErrorKind::BadRequest | WebFrameworkErrorKind::WebSocketRejected => {
                 StatusCode::BAD_REQUEST
             }
@@ -195,9 +188,6 @@ impl WebFrameworkError {
 
     pub fn result_code(&self) -> i32 {
         use sdkwork_utils_rust::SdkWorkResultCode;
-        if let Some(code) = self.result_code_override {
-            return code;
-        }
         match self.kind {
             WebFrameworkErrorKind::MissingCredentials => {
                 SdkWorkResultCode::AuthenticationRequired.as_i32()
@@ -206,6 +196,12 @@ impl WebFrameworkError {
             WebFrameworkErrorKind::InvalidCredentials => SdkWorkResultCode::InvalidToken.as_i32(),
             WebFrameworkErrorKind::RevokedCredentials => SdkWorkResultCode::SessionRevoked.as_i32(),
             WebFrameworkErrorKind::Forbidden => SdkWorkResultCode::PermissionRequired.as_i32(),
+            WebFrameworkErrorKind::TenantAccessDenied => {
+                SdkWorkResultCode::TenantAccessDenied.as_i32()
+            }
+            WebFrameworkErrorKind::OrganizationAccessDenied => {
+                SdkWorkResultCode::OrganizationAccessDenied.as_i32()
+            }
             WebFrameworkErrorKind::BadRequest => SdkWorkResultCode::ValidationError.as_i32(),
             WebFrameworkErrorKind::UnprocessableEntity => {
                 SdkWorkResultCode::UnprocessableEntity.as_i32()
@@ -245,6 +241,10 @@ impl fmt::Display for WebFrameworkErrorKind {
             WebFrameworkErrorKind::InvalidCredentials => write!(f, "invalid_credentials"),
             WebFrameworkErrorKind::RevokedCredentials => write!(f, "revoked_credentials"),
             WebFrameworkErrorKind::Forbidden => write!(f, "forbidden"),
+            WebFrameworkErrorKind::TenantAccessDenied => write!(f, "tenant_access_denied"),
+            WebFrameworkErrorKind::OrganizationAccessDenied => {
+                write!(f, "organization_access_denied")
+            }
             WebFrameworkErrorKind::BadRequest => write!(f, "bad_request"),
             WebFrameworkErrorKind::UnprocessableEntity => write!(f, "unprocessable_entity"),
             WebFrameworkErrorKind::Conflict => write!(f, "conflict"),
@@ -270,6 +270,8 @@ impl WebFrameworkErrorKind {
             Self::InvalidCredentials => "invalid-credentials",
             Self::RevokedCredentials => "revoked-credentials",
             Self::Forbidden => "forbidden",
+            Self::TenantAccessDenied => "tenant-access-denied",
+            Self::OrganizationAccessDenied => "organization-access-denied",
             Self::BadRequest => "bad-request",
             Self::UnprocessableEntity => "unprocessable-entity",
             Self::Conflict => "conflict",
