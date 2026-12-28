@@ -128,6 +128,7 @@ impl ApiProblem {
             auth_profile: None,
             failed_stage: None,
             reason: None,
+            result_code_override: None,
         }
     }
 

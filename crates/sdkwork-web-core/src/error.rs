@@ -33,6 +33,10 @@ pub struct WebFrameworkError {
     pub auth_profile: Option<String>,
     pub failed_stage: Option<String>,
     pub reason: Option<String>,
+    /// More specific registered platform result code when one HTTP kind
+    /// (`403`) carries several semantic denials, such as tenant vs
+    /// organization scope rejection (`40303` / `40304`).
+    pub result_code_override: Option<i32>,
 }
 
 pub type AppRequestContextError = WebFrameworkError;
@@ -47,7 +51,21 @@ impl WebFrameworkError {
             auth_profile: None,
             failed_stage: None,
             reason: None,
+            result_code_override: None,
         }
+    }
+
+    pub fn with_result_code(mut self, code: i32) -> Self {
+        self.result_code_override = Some(code);
+        self
+    }
+
+    pub fn tenant_access_denied(message: impl Into<String>) -> Self {
+        Self::new(WebFrameworkErrorKind::Forbidden, message).with_result_code(40303)
+    }
+
+    pub fn organization_access_denied(message: impl Into<String>) -> Self {
+        Self::new(WebFrameworkErrorKind::Forbidden, message).with_result_code(40304)
     }
 
     pub fn missing_credentials(message: impl Into<String>) -> Self {
@@ -112,6 +130,7 @@ impl WebFrameworkError {
             auth_profile: None,
             failed_stage: None,
             reason: None,
+            result_code_override: None,
         }
     }
 
@@ -176,6 +195,9 @@ impl WebFrameworkError {
 
     pub fn result_code(&self) -> i32 {
         use sdkwork_utils_rust::SdkWorkResultCode;
+        if let Some(code) = self.result_code_override {
+            return code;
+        }
         match self.kind {
             WebFrameworkErrorKind::MissingCredentials => {
                 SdkWorkResultCode::AuthenticationRequired.as_i32()

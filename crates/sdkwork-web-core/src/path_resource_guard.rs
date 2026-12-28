@@ -81,7 +81,7 @@ pub fn verify_path_resource_ids_match_principal(
             if allows_cross_tenant_resource_access(ctx, required_permission) {
                 return Ok(());
             }
-            return Err(WebFrameworkError::forbidden(format!(
+            return Err(WebFrameworkError::tenant_access_denied(format!(
                 "path tenant resource id `{path_tenant}` does not match authenticated tenant `{}`",
                 principal.tenant_id()
             )));
@@ -94,7 +94,7 @@ pub fn verify_path_resource_ids_match_principal(
             if allows_cross_tenant_resource_access(ctx, required_permission) {
                 return Ok(());
             }
-            return Err(WebFrameworkError::forbidden(format!(
+            return Err(WebFrameworkError::organization_access_denied(format!(
                 "path organization resource id `{path_org}` does not match authenticated organization `{principal_org}`"
             )));
         }
@@ -192,6 +192,25 @@ mod tests {
         )
         .expect_err("tenant mismatch");
         assert!(error.message.contains("100002"));
+        assert_eq!(40303, error.result_code());
+    }
+
+    #[test]
+    fn rejects_mismatched_organization_path_resource_with_organization_code() {
+        let ctx = principal_context(
+            "100001",
+            Some("9001"),
+            &[],
+            "/backend/v3/api/iam/organizations/9002/members",
+        );
+        let error = verify_path_resource_ids_match_principal(
+            &ctx,
+            "/backend/v3/api/iam/organizations/{organizationId}/members",
+            None,
+        )
+        .expect_err("organization mismatch");
+        assert_eq!(40304, error.result_code());
+        assert_eq!(403, error.status().as_u16());
     }
 
     #[test]
