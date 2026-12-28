@@ -22,6 +22,7 @@ pub struct OwnedProblemCorrelation {
     pub route_template: Option<String>,
     pub fallback_path: Option<String>,
     pub operation_id: Option<String>,
+    pub locale: Option<String>,
 }
 
 impl OwnedProblemCorrelation {
@@ -35,6 +36,7 @@ impl OwnedProblemCorrelation {
                 route_template: correlation.route_template.map(str::to_owned),
                 fallback_path: correlation.fallback_path.map(str::to_owned),
                 operation_id: correlation.operation_id.map(str::to_owned),
+                locale: correlation.locale.map(str::to_owned),
             };
         }
         let request_id =
@@ -48,6 +50,7 @@ impl OwnedProblemCorrelation {
             route_template: None,
             fallback_path: Some(request.uri().path().to_owned()),
             operation_id: None,
+            locale: None,
         }
     }
 
@@ -59,6 +62,7 @@ impl OwnedProblemCorrelation {
                 self.fallback_path.as_deref(),
                 self.operation_id.as_deref(),
             )
+            .with_locale(self.locale.as_deref())
     }
 }
 

@@ -673,6 +673,7 @@ impl WebRequestContext {
                 .as_ref()
                 .map(|operation| operation.operation_id.as_str()),
         )
+        .with_locale(self.locale.as_deref())
     }
 
     pub fn problem_routing(&self) -> sdkwork_utils_rust::SdkWorkProblemRouting {

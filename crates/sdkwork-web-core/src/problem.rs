@@ -21,28 +21,10 @@ fn is_problem_json(response: &Response) -> bool {
 }
 
 fn map_result_code(code: i32) -> SdkWorkResultCode {
-    match code {
-        40001 => SdkWorkResultCode::ValidationError,
-        40101 => SdkWorkResultCode::AuthenticationRequired,
-        40102 => SdkWorkResultCode::TokenExpired,
-        40103 => SdkWorkResultCode::InvalidToken,
-        40104 => SdkWorkResultCode::SessionRevoked,
-        40301 => SdkWorkResultCode::PermissionRequired,
-        40401 => SdkWorkResultCode::NotFound,
-        40501 => SdkWorkResultCode::MethodNotAllowed,
-        40801 => SdkWorkResultCode::RequestTimeout,
-        // Funding shortfall reported by a downstream payment/billing surface.
-        // Without this arm the code falls into the `_ => InternalError` branch
-        // and the client sees a 500 instead of an actionable 402.
-        40201 => SdkWorkResultCode::InsufficientBalance,
-        40901 => SdkWorkResultCode::Conflict,
-        41101 => SdkWorkResultCode::PaymentGatewayRejected,
-        41301 => SdkWorkResultCode::PayloadTooLarge,
-        42201 => SdkWorkResultCode::UnprocessableEntity,
-        42901 => SdkWorkResultCode::RateLimitExceeded,
-        50301 => SdkWorkResultCode::ServiceUnavailable,
-        _ => SdkWorkResultCode::InternalError,
-    }
+    // Keep every registered platform result code intact. Falling unknown or
+    // newly registered client codes into `InternalError` turned a 40401/40003
+    // response into a 50001 body during framework error normalization.
+    SdkWorkResultCode::from_i32(code).unwrap_or(SdkWorkResultCode::InternalError)
 }
 
 fn result_code_from_status(status: axum::http::StatusCode) -> SdkWorkResultCode {
@@ -80,6 +62,7 @@ pub struct ProblemCorrelation<'a> {
     pub route_template: Option<&'a str>,
     pub fallback_path: Option<&'a str>,
     pub operation_id: Option<&'a str>,
+    pub locale: Option<&'a str>,
 }
 
 impl<'a> ProblemCorrelation<'a> {
@@ -102,6 +85,11 @@ impl<'a> ProblemCorrelation<'a> {
         self.route_template = route_template;
         self.fallback_path = fallback_path;
         self.operation_id = operation_id;
+        self
+    }
+
+    pub fn with_locale(mut self, locale: Option<&'a str>) -> Self {
+        self.locale = locale.filter(|value| !value.trim().is_empty());
         self
     }
 
@@ -212,6 +200,11 @@ pub async fn enrich_problem_response(
         WebFrameworkError::internal_server_error(format!("invalid problem response json: {error}"))
     })?;
     enrich_problem_detail_value(&mut payload, &correlation.routing());
+    if let Some(locale) = correlation.locale {
+        if payload.get("locale").is_none_or(serde_json::Value::is_null) {
+            payload["locale"] = serde_json::Value::String(locale.to_owned());
+        }
+    }
     if let Some(trace_id) = correlation.resolved_trace_id() {
         payload["traceId"] = serde_json::Value::String(trace_id);
     }
@@ -262,6 +255,9 @@ fn replace_with_standard_problem(
     );
     problem.status = status.as_u16();
     let mut payload = serde_json::to_value(problem).expect("problem detail is serializable");
+    if let Some(locale) = correlation.locale {
+        payload["locale"] = serde_json::Value::String(locale.to_owned());
+    }
     // Preserve explicit route-selection diagnostics when the upstream handler
     // attached `x-sdkwork-route-stage` / `x-sdkwork-route-reason` headers.
     // Without this the standard `client_safe_detail` remap collapses a Cloud
@@ -328,6 +324,9 @@ pub fn problem_response(
     );
     problem.status = status.as_u16();
     let mut payload = serde_json::to_value(problem).expect("problem detail is serializable");
+    if let Some(locale) = correlation.locale {
+        payload["locale"] = serde_json::Value::String(locale.to_owned());
+    }
     if let Some(auth_profile) = error.auth_profile.as_deref() {
         payload["authProfile"] = serde_json::Value::String(auth_profile.to_owned());
     }
@@ -594,12 +593,14 @@ mod tests {
         );
         assert_eq!("handler-local-trace", payload["traceId"].as_str().unwrap());
 
-        let correlation = ProblemCorrelation::new(Some("req-1"), Some("trace-abc")).with_routing(
-            Some("GET"),
-            Some("/app/v3/api/wallet/transactions"),
-            None,
-            Some("wallet.transactions.list"),
-        );
+        let correlation = ProblemCorrelation::new(Some("req-1"), Some("trace-abc"))
+            .with_routing(
+                Some("GET"),
+                Some("/app/v3/api/wallet/transactions"),
+                None,
+                Some("wallet.transactions.list"),
+            )
+            .with_locale(Some("zh-CN"));
         let mut response = (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             [(header::CONTENT_TYPE, "application/problem+json")],
@@ -618,6 +619,37 @@ mod tests {
             enriched["operationId"].as_str().unwrap()
         );
         assert_eq!("trace-abc", enriched["traceId"].as_str().unwrap());
+        assert_eq!("zh-CN", enriched["locale"].as_str().unwrap());
+        assert_eq!("errors.result.50001", enriched["i18nKey"].as_str().unwrap());
+    }
+
+    #[test]
+    fn platform_result_code_mapping_preserves_all_registered_codes() {
+        for (numeric, expected) in [
+            (40001, SdkWorkResultCode::ValidationError),
+            (40002, SdkWorkResultCode::MalformedRequest),
+            (40003, SdkWorkResultCode::InvalidParameter),
+            (40004, SdkWorkResultCode::MissingRequiredField),
+            (40302, SdkWorkResultCode::InsufficientScope),
+            (40303, SdkWorkResultCode::TenantAccessDenied),
+            (40304, SdkWorkResultCode::OrganizationAccessDenied),
+            (40401, SdkWorkResultCode::NotFound),
+            (40901, SdkWorkResultCode::Conflict),
+            (42901, SdkWorkResultCode::RateLimitExceeded),
+            (50001, SdkWorkResultCode::InternalError),
+            (50301, SdkWorkResultCode::ServiceUnavailable),
+        ] {
+            assert_eq!(
+                expected,
+                map_result_code(numeric),
+                "platform code {numeric}"
+            );
+        }
+        assert_eq!(
+            SdkWorkResultCode::InternalError,
+            map_result_code(79999),
+            "unregistered integration codes must still map to a safe server code"
+        );
     }
 
     #[test]
