@@ -268,10 +268,15 @@ pub async fn listen_for_deploy_app_changes(
         return Err(error);
     }
     loop {
-        let notification = tokio::time::timeout(Duration::from_secs(30), listener.recv())
-            .await
-            .map_err(|_| "deploy invalidation connection idle timeout".to_owned())?
-            .map_err(|error| error.to_string())?;
+        let notification =
+            match tokio::time::timeout(Duration::from_secs(30), listener.recv()).await {
+                Ok(Ok(notification)) => notification,
+                Ok(Err(error)) => return Err(error.to_string()),
+                // Silence on the notification channel is normal. PgListener owns
+                // the underlying connection liveness; timing out here must not
+                // tear down the subscription and wipe the admission cache.
+                Err(_) => continue,
+            };
         let changed = serde_json::from_str::<Change>(notification.payload())
             .map_err(|_| "malformed deploy application change notification".to_owned())?;
         if changed.deploy_application_id > 0 && changed.tenant_id > 0 && changed.version > 0 {
