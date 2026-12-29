@@ -25,7 +25,7 @@ pub enum OpenApiAuthScheme {
 /// Kind of a single open-api bearer credential after classification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OpenApiCredentialKind {
-    /// A gateway/platform API key (conventionally `sk-`/`sp-` prefixed).
+    /// A gateway/platform API key (conventionally `sk-`/`sp-`/`ok-` prefixed).
     ApiKey,
     /// An SDKWork login auth token.
     AuthToken,
@@ -41,7 +41,7 @@ pub trait OpenApiBearerCredentialClassifier: Send + Sync + 'static {
 }
 
 /// Default classifier: credentials starting with an API key prefix
-/// (`sk-` or `sp-`) are treated as API keys; everything else is an auth token.
+/// (`sk-`, `sp-`, or `ok-`) are treated as API keys; everything else is an auth token.
 #[derive(Clone, Debug)]
 pub struct PrefixedOpenApiBearerCredentialClassifier {
     pub api_key_prefixes: Vec<String>,
@@ -50,7 +50,11 @@ pub struct PrefixedOpenApiBearerCredentialClassifier {
 impl Default for PrefixedOpenApiBearerCredentialClassifier {
     fn default() -> Self {
         Self {
-            api_key_prefixes: vec!["sk-".to_string(), "sp-".to_string()],
+            api_key_prefixes: vec![
+                "sk-".to_string(),
+                "sp-".to_string(),
+                "ok-".to_string(),
+            ],
         }
     }
 }
@@ -581,6 +585,10 @@ mod tests {
         assert_eq!(
             OpenApiCredentialKind::ApiKey,
             classifier.classify("sp-0123456789abcdef")
+        );
+        assert_eq!(
+            OpenApiCredentialKind::ApiKey,
+            classifier.classify("ok-42-0123456789abcdef")
         );
         assert_eq!(
             OpenApiCredentialKind::AuthToken,

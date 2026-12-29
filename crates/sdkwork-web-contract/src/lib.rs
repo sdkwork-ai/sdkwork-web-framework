@@ -82,7 +82,7 @@ pub enum RouteAuth {
     ApiKeyOrDualToken,
     /// Header-driven open-api auth: a single `Authorization: Bearer` credential
     /// is classified by [`OpenApiBearerCredentialClassifier`] — API keys
-    /// (`sk-`/`sp-` prefixed) resolve through the API key channel, any other
+    /// (`sk-`/`sp-`/`ok-` prefixed) resolve through the API key channel, any other
     /// value is treated as an SDKWork auth token.
     OpenApiBearerFlexible,
     /// Refresh-token proof supplied in the typed request body without credential headers.

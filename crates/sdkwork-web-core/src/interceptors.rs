@@ -994,7 +994,7 @@ where
                 _ => {}
             }
             // OpenApiBearerFlexible: a single bearer credential is classified
-            // into the API key channel (sk-/sp- prefixes) or the auth token
+            // into the API key channel (sk-/sp-/ok- prefixes) or the auth token
             // channel, resolved by the configured classifier.
             if state.route_auth == Some(RouteAuth::OpenApiBearerFlexible) {
                 let (auth_mode, principal) = resolve_open_api_bearer_flexible(

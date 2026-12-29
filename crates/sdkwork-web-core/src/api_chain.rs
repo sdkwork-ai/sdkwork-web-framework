@@ -471,7 +471,7 @@ where
     }
 
     /// Overrides the bearer credential classifier used by
-    /// [`RouteAuth::OpenApiBearerFlexible`] routes (default: `sk-`/`sp-` prefixes).
+    /// [`RouteAuth::OpenApiBearerFlexible`] routes (default: `sk-`/`sp-`/`ok-` prefixes).
     pub fn with_open_api_bearer_classifier(
         mut self,
         classifier: DynOpenApiBearerCredentialClassifier,
