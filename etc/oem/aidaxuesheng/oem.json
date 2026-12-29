@@ -75,8 +75,8 @@
   },
   "surfaces": {
     "sdkwork-web-framework-pc": {
-      "deployApplicationId": "390909109420953600",
-      "deployApplicationUuid": "a2722687-e699-417d-b6b5-4acf675e6845"
+      "deployApplicationId": "396344229451796480",
+      "deployApplicationUuid": "46c2f6c3-62e4-4c52-b655-74c4c68b3d51"
     }
   },
   "tokens": {
@@ -86,7 +86,7 @@
     "ownershipScope": "TENANT"
   },
   "repository": {
-    "deployApplicationId": "390909109416759296",
-    "deployApplicationUuid": "f3b110ec-59ae-4147-a03d-16d8596d2294"
+    "deployApplicationId": "396344229447602176",
+    "deployApplicationUuid": "c2766946-3092-4cc8-bfb3-277bdcdb8166"
   }
 }
