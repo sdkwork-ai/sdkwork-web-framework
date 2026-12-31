@@ -742,6 +742,22 @@ impl SecurityPolicy {
         route: &sdkwork_web_contract::HttpRoute,
         headers: &axum::http::HeaderMap,
     ) -> Result<(), WebFrameworkError> {
+        Self::validate_route_auth_credentials_on_surface(route, headers, None)
+    }
+
+    /// Surface-aware credential-header allowlist check.
+    ///
+    /// `RouteAuth::Public` stays anonymous, but on app-api / backend-api the
+    /// application `Access-Token` is the tenant credential that scopes
+    /// per-application resources (for example each application's login QR
+    /// code). It is accepted there as optional context: resolved when valid,
+    /// ignored when absent or stale. Other surfaces keep rejecting it so the
+    /// open-api / internal-api credential vocabulary stays closed.
+    pub fn validate_route_auth_credentials_on_surface(
+        route: &sdkwork_web_contract::HttpRoute,
+        headers: &axum::http::HeaderMap,
+        api_surface: Option<&crate::request_context::WebApiSurface>,
+    ) -> Result<(), WebFrameworkError> {
         let route_auth = route.auth;
         if route_auth == RouteAuth::Compatibility {
             let compatibility = route.compatibility_auth.as_ref().ok_or_else(|| {
@@ -778,14 +794,32 @@ impl SecurityPolicy {
             }
             return Ok(());
         }
-        Self::validate_standard_route_auth_credentials(route_auth, headers)
+        let public_accepts_access_token = route_auth == RouteAuth::Public
+            && matches!(
+                api_surface,
+                Some(
+                    crate::request_context::WebApiSurface::AppApi
+                        | crate::request_context::WebApiSurface::BackendApi
+                )
+            );
+        Self::validate_standard_route_auth_credentials(
+            route_auth,
+            headers,
+            public_accepts_access_token,
+        )
     }
 
     fn validate_standard_route_auth_credentials(
         route_auth: RouteAuth,
         headers: &axum::http::HeaderMap,
+        public_accepts_access_token: bool,
     ) -> Result<(), WebFrameworkError> {
         let allowed: &[&str] = match route_auth {
+            // Anonymous routes stay anonymous, but app-api / backend-api callers
+            // still send the application `Access-Token` as the tenant credential.
+            // It is an optional context input (resolved when valid, ignored when
+            // absent or stale), never a gate on the anonymous entry point.
+            RouteAuth::Public if public_accepts_access_token => &["access-token"],
             RouteAuth::Public | RouteAuth::BootstrapBody | RouteAuth::RefreshToken => &[],
             RouteAuth::CredentialEntryBootstrap => &["access-token"],
             RouteAuth::DualToken | RouteAuth::DualTokenOrAnonymous => {
@@ -855,6 +889,7 @@ impl SecurityPolicy {
         Self::validate_standard_route_auth_credentials(
             RouteAuth::CredentialEntryBootstrap,
             headers,
+            false,
         )?;
         for name in crate::constants::FORBIDDEN_CLIENT_IDENTITY_HEADERS {
             if headers.contains_key(*name) {
@@ -1285,6 +1320,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn public_route_accepts_optional_access_token_only_on_app_and_backend_surfaces() {
+        use crate::request_context::WebApiSurface;
+
+        let public = route(RouteAuth::Public);
+        let with_header = |name: &'static str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::HeaderName::from_static(name),
+                axum::http::HeaderValue::from_static("credential"),
+            );
+            headers
+        };
+
+        for surface in [WebApiSurface::AppApi, WebApiSurface::BackendApi] {
+            SecurityPolicy::validate_route_auth_credentials_on_surface(
+                &public,
+                &with_header("access-token"),
+                Some(&surface),
+            )
+            .unwrap_or_else(|error| {
+                panic!("{surface:?} public route must accept optional access-token: {error}")
+            });
+            for header in [
+                "authorization",
+                "x-api-key",
+                "x-sdkwork-ingress-token",
+                "x-sdkwork-agent-token",
+            ] {
+                let error = SecurityPolicy::validate_route_auth_credentials_on_surface(
+                    &public,
+                    &with_header(header),
+                    Some(&surface),
+                )
+                .expect_err("non-access-token credential stays rejected on anonymous routes");
+                assert_eq!(
+                    Some("credential-profile-contamination"),
+                    error.reason.as_deref()
+                );
+            }
+        }
+
+        for surface in [
+            WebApiSurface::OpenApi,
+            WebApiSurface::InternalApi,
+            WebApiSurface::GatewayApi,
+            WebApiSurface::Unknown,
+        ] {
+            let error = SecurityPolicy::validate_route_auth_credentials_on_surface(
+                &public,
+                &with_header("access-token"),
+                Some(&surface),
+            )
+            .expect_err("access-token stays rejected on non app/backend public routes");
+            assert_eq!(
+                Some("credential-profile-contamination"),
+                error.reason.as_deref()
+            );
+        }
+
+        // Surface-agnostic callers keep the strict anonymous allowlist.
+        SecurityPolicy::validate_route_auth_credentials(&public, &with_header("access-token"))
+            .expect_err("surface-agnostic validation keeps anonymous routes credential-free");
     }
 
     #[test]

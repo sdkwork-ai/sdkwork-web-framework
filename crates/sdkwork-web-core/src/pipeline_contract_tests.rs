@@ -1189,7 +1189,7 @@ async fn manifest_app_api_public_route_skips_credentials() {
 }
 
 #[tokio::test]
-async fn manifest_public_route_rejects_malformed_optional_access_token() {
+async fn manifest_app_api_public_route_ignores_malformed_optional_access_token() {
     use sdkwork_web_contract::{HttpMethod, HttpRoute};
 
     const ROUTES: &[HttpRoute] = &[HttpRoute::public(
@@ -1211,10 +1211,121 @@ async fn manifest_public_route_rejects_malformed_optional_access_token() {
         .body(Body::empty())
         .expect("request");
     let mut state = WebCallState::from_request(&request);
+    chain
+        .before(&mut state, &mut request, &runtime)
+        .await
+        .expect("malformed optional access token must not turn an anonymous route into a 4xx");
+    assert!(state.public_path);
+    assert_eq!(WebAuthMode::Public, state.auth_mode);
+    assert!(
+        state.principal.is_none(),
+        "malformed access token is ignored, not promoted to a principal"
+    );
+}
+
+#[tokio::test]
+async fn manifest_app_api_public_route_resolves_optional_access_token_for_tenant_context() {
+    use sdkwork_web_contract::{HttpMethod, HttpRoute};
+
+    const ROUTES: &[HttpRoute] = &[HttpRoute::public(
+        HttpMethod::Post,
+        "/app/v3/api/oauth/device_authorizations",
+        "oauth",
+        "deviceAuthorizations.create",
+    )];
+
+    let runtime = WebCallRuntime::new(DefaultWebRequestContextResolver::default())
+        .with_route_manifest(HttpRouteManifest::new(ROUTES));
+    let chain = WebCallInterceptorChain::standard();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/app/v3/api/oauth/device_authorizations")
+        .header("content-type", "application/json")
+        .header("Access-Token", fixture_access_header())
+        .body(Body::from(r#"{"purpose":"login"}"#))
+        .expect("request");
+    let mut state = WebCallState::from_request(&request);
+    chain
+        .before(&mut state, &mut request, &runtime)
+        .await
+        .expect("anonymous route must accept the optional application access token");
+    assert!(state.public_path);
+    assert_eq!(WebAuthMode::Public, state.auth_mode);
+    assert_eq!(
+        Some("100001"),
+        state
+            .principal
+            .as_ref()
+            .map(|principal| principal.tenant_id())
+    );
+    let context = state.to_context().expect("request context");
+    assert_eq!(Some("100001"), context.tenant_id());
+}
+
+#[tokio::test]
+async fn manifest_app_api_public_route_rejects_non_access_token_credentials() {
+    use sdkwork_web_contract::{HttpMethod, HttpRoute};
+
+    const ROUTES: &[HttpRoute] = &[HttpRoute::public(
+        HttpMethod::Post,
+        "/app/v3/api/oauth/device_authorizations",
+        "oauth",
+        "deviceAuthorizations.create",
+    )];
+
+    let runtime = WebCallRuntime::new(DefaultWebRequestContextResolver::default())
+        .with_route_manifest(HttpRouteManifest::new(ROUTES));
+    let chain = WebCallInterceptorChain::standard();
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/app/v3/api/oauth/device_authorizations")
+        .header("content-type", "application/json")
+        .header("Authorization", fixture_auth_header())
+        .body(Body::from(r#"{"purpose":"login"}"#))
+        .expect("request");
+    let mut state = WebCallState::from_request(&request);
     let error = chain
         .before(&mut state, &mut request, &runtime)
         .await
-        .expect_err("semicolon claim-string access token");
+        .expect_err("anonymous app-api route still rejects user Authorization");
+    assert_eq!(WebFrameworkErrorKind::BadRequest, error.kind);
+    assert_eq!(
+        Some("credential-profile-contamination"),
+        error.reason.as_deref()
+    );
+}
+
+#[tokio::test]
+async fn manifest_open_api_public_route_still_rejects_access_token() {
+    use sdkwork_web_contract::{HttpMethod, HttpRoute, RouteAuth};
+
+    const ROUTES: &[HttpRoute] = &[HttpRoute::new(
+        HttpMethod::Get,
+        "/im/v3/api/realtime/ws",
+        "realtime",
+        "realtime.websocket.upgrade",
+        RouteAuth::Public,
+    )];
+
+    let profile = WebRequestContextProfile {
+        open_api_prefixes: vec!["/im/v3/api".to_owned()],
+        ..Default::default()
+    };
+    let runtime = WebCallRuntime::new(DefaultWebRequestContextResolver::default())
+        .with_profile(profile)
+        .with_route_manifest(HttpRouteManifest::new(ROUTES));
+    let chain = WebCallInterceptorChain::standard();
+    let mut request = Request::builder()
+        .method("GET")
+        .uri("/im/v3/api/realtime/ws")
+        .header("Access-Token", fixture_access_header())
+        .body(Body::empty())
+        .expect("request");
+    let mut state = WebCallState::from_request(&request);
+    let error = chain
+        .before(&mut state, &mut request, &runtime)
+        .await
+        .expect_err("open-api public route keeps its closed credential vocabulary");
     assert_eq!(WebFrameworkErrorKind::BadRequest, error.kind);
     assert_eq!(
         Some("credential-profile-contamination"),

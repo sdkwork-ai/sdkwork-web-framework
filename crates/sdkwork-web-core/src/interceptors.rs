@@ -169,7 +169,11 @@ where
                 }
                 if let Some(manifest) = runtime.route_manifest.as_ref() {
                     if let Some(route) = manifest.match_route(&state.method, &state.path) {
-                        SecurityPolicy::validate_route_auth_credentials(route, request.headers())?;
+                        SecurityPolicy::validate_route_auth_credentials_on_surface(
+                            route,
+                            request.headers(),
+                            Some(&state.api_surface),
+                        )?;
                     }
                 }
                 if !matches!(
@@ -1134,6 +1138,28 @@ where
                     ) {
                         state.auth_mode = WebAuthMode::Public;
                         state.principal = None;
+                        // Anonymous routes stay anonymous, but the application
+                        // `Access-Token` is the tenant credential that scopes
+                        // per-application resources (for example the login QR
+                        // code of each application). Resolve it as optional
+                        // tenant context when present and valid; an absent,
+                        // stale, or malformed token must never turn an
+                        // anonymous entry point into a 400/401.
+                        let optional_access_token = state.credentials.access_token.clone();
+                        if let Some(access_token) = optional_access_token.as_deref() {
+                            match runtime.resolver.resolve_access_token(access_token).await {
+                                Ok(principal) => {
+                                    state.principal = Some(principal);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(
+                                        path = %state.path,
+                                        error = %error,
+                                        "ignoring optional access-token on anonymous route"
+                                    );
+                                }
+                            }
+                        }
                         return Ok(());
                     }
                     return Err(WebFrameworkError::missing_credentials(
