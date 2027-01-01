@@ -50,11 +50,7 @@ pub struct PrefixedOpenApiBearerCredentialClassifier {
 impl Default for PrefixedOpenApiBearerCredentialClassifier {
     fn default() -> Self {
         Self {
-            api_key_prefixes: vec![
-                "sk-".to_string(),
-                "sp-".to_string(),
-                "ok-".to_string(),
-            ],
+            api_key_prefixes: vec!["sk-".to_string(), "sp-".to_string(), "ok-".to_string()],
         }
     }
 }
