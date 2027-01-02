@@ -101,6 +101,20 @@ pub trait WebRequestContextResolver: Clone + Send + Sync + 'static {
         false
     }
 
+    /// Whether `resolve_dual_token` authenticates a host-defined, non-IAM-JWT
+    /// credential pair (for example an application-owned signed session token
+    /// carried in both `Authorization` and `Access-Token`).
+    ///
+    /// The pipeline still enforces the declared profile, rejects mixed or
+    /// partial credential channels, and requires [Self::uses_verified_signatures]
+    /// to be true. When this returns true the host resolver owns signature,
+    /// claim-consistency, expiry, revocation, and scope verification, so the
+    /// framework does not re-parse the pair as SDKWork IAM JWTs and does not
+    /// gate it on IAM deploy-application admission.
+    fn uses_custom_dual_token_credentials(&self) -> bool {
+        false
+    }
+
     /// Reports whether the resolver wires claim-embedded API key lookup (dev-only).
     fn uses_default_api_key_lookup(&self) -> bool {
         false
@@ -186,6 +200,9 @@ impl<R: WebRequestContextResolver> WebRequestContextResolver for std::sync::Arc<
     }
     fn uses_verified_signatures(&self) -> bool {
         (**self).uses_verified_signatures()
+    }
+    fn uses_custom_dual_token_credentials(&self) -> bool {
+        (**self).uses_custom_dual_token_credentials()
     }
     fn uses_default_api_key_lookup(&self) -> bool {
         (**self).uses_default_api_key_lookup()
@@ -901,6 +918,9 @@ where
 
     fn uses_verified_signatures(&self) -> bool {
         self.inner.uses_verified_signatures()
+    }
+    fn uses_custom_dual_token_credentials(&self) -> bool {
+        self.inner.uses_custom_dual_token_credentials()
     }
     fn uses_default_api_key_lookup(&self) -> bool {
         self.inner.uses_default_api_key_lookup()

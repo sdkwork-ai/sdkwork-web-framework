@@ -477,6 +477,10 @@ where
         self.inner.uses_verified_signatures()
     }
 
+    fn uses_custom_dual_token_credentials(&self) -> bool {
+        self.inner.uses_custom_dual_token_credentials()
+    }
+
     fn uses_default_api_key_lookup(&self) -> bool {
         self.inner.uses_default_api_key_lookup()
     }

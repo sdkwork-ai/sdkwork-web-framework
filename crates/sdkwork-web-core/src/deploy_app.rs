@@ -439,6 +439,9 @@ where
             && self.resolver.resolver_production_profile()
                 != crate::resolvers::ResolverProductionProfile::Unspecified
     }
+    fn uses_custom_dual_token_credentials(&self) -> bool {
+        self.resolver.uses_custom_dual_token_credentials()
+    }
     fn uses_default_api_key_lookup(&self) -> bool {
         self.resolver.uses_default_api_key_lookup()
     }
@@ -757,10 +760,14 @@ where
                 state.api_surface,
                 WebApiSurface::AppApi | WebApiSurface::BackendApi | WebApiSurface::GatewayApi
             );
-            // Machine open-api credentials (API key / OAuth) and internal
-            // ingress are not application sessions. Only a dual-token branch
-            // selected on such a route is enforced below.
-            if !application_surface && state.auth_mode != WebAuthMode::DualToken {
+            // Machine open-api credentials (API key / OAuth), host-defined
+            // non-IAM dual credentials, and internal ingress are not SDKWork
+            // application sessions. Only an IAM dual-token branch selected on
+            // such a route is enforced below.
+            if !application_surface
+                && (state.auth_mode != WebAuthMode::DualToken
+                    || runtime.resolver.uses_custom_dual_token_credentials())
+            {
                 return Ok(());
             }
             if state.route_auth == Some(sdkwork_web_contract::RouteAuth::DualTokenOrAnonymous)

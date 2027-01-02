@@ -428,7 +428,10 @@ where
             StandardWebCallInterceptorKind::RequestContextResolution => {
                 let headers = request.headers().clone();
                 resolve_request_context(state, &headers, runtime).await?;
-                if state.auth_mode == WebAuthMode::DualToken && !is_cors_preflight(state) {
+                if state.auth_mode == WebAuthMode::DualToken
+                    && !is_cors_preflight(state)
+                    && !runtime.resolver.uses_custom_dual_token_credentials()
+                {
                     let request_verified = matches!(
                         state.principal.as_ref().and_then(|p| p.verification),
                         Some(crate::request_context::WebCredentialVerification::AppJwt)
@@ -459,7 +462,10 @@ where
                 }
             }
             StandardWebCallInterceptorKind::CredentialBinding => {
-                if !state.cors_preflight && state.auth_mode == WebAuthMode::DualToken {
+                if !state.cors_preflight
+                    && state.auth_mode == WebAuthMode::DualToken
+                    && !runtime.resolver.uses_custom_dual_token_credentials()
+                {
                     let configured = runtime.credential_validator.as_deref().ok_or_else(|| {
                         WebFrameworkError::dependency_unavailable(
                             "Verified application credential binding is not configured",
@@ -1028,13 +1034,22 @@ where
             .await?;
             state.principal = Some(match auth_mode {
                 WebAuthMode::DualToken => {
-                    crate::deploy_app::check_dual_pair(
-                        &runtime.resolver,
-                        &state.credentials,
-                        principal,
-                        runtime.credential_validator.as_deref(),
-                    )
-                    .await?
+                    if runtime.resolver.uses_custom_dual_token_credentials() {
+                        if !runtime.resolver.uses_verified_signatures() {
+                            return Err(WebFrameworkError::invalid_credentials(
+                                "Custom dual-token credentials require a signature-verifying resolver",
+                            ));
+                        }
+                        principal
+                    } else {
+                        crate::deploy_app::check_dual_pair(
+                            &runtime.resolver,
+                            &state.credentials,
+                            principal,
+                            runtime.credential_validator.as_deref(),
+                        )
+                        .await?
+                    }
                 }
                 WebAuthMode::Compatibility => crate::deploy_app::mark_verified(
                     principal,
